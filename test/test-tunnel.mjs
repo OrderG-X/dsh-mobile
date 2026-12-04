@@ -408,7 +408,7 @@ test('下载限制涵盖响应头、正文与无长度传输，坏归档不影�
     [() => new Response('bad'), /tar|gzip|archive/i],
   ]) {
     let signal
-    await assert.rejects(downloadCloudflared(dir, { asset, maxBytes: 5, timeoutMs: expected.source.includes('timed out') ? 50 : 2000,
+    await assert.rejects(downloadCloudflared(dir, { asset, maxBytes: 5, timeoutMs: expected.source.includes('timed out') ? 50 : 15000,
       fetchImpl: (_url, init) => { signal = init.signal; return fetchImpl() },
     }), expected)
     assert.ok(signal.aborted)

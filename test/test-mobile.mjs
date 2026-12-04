@@ -395,7 +395,7 @@ test('固定模式遇到端口占用暂停命名隧道与外网链接，退出�
   const { mobile, store, calls, done } = await setup({ installed: true })
   t.after(done)
   const preferred = store.state.port
-  const occupied = net.createServer().listen(preferred, '127.0.0.1')
+  const occupied = net.createServer().listen(preferred, '0.0.0.0')
   await once(occupied, 'listening')
   t.after(() => occupied.close())
   for (const mode of ['custom', 'named']) {
