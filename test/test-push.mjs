@@ -154,7 +154,7 @@ function fakeCtx() {
   const on = {}
   return {
     on(name, fn, prepend) { (on[name] ||= []).push({ fn, prepend }); return () => {} },
-    emit(name, payload) { for (const l of on[name] || []) l.fn(payload) },
+    emit(name, ...args) { for (const l of on[name] || []) l.fn(...args) },
     waterfall(name, payload, fallback) { return on[name][0].fn(payload, fallback) },
     listeners: on,
   }
@@ -256,4 +256,71 @@ test('设置页：存推送地址、认不出来报错、发一条试试', async
     await mobile.stopAll()
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('超 30 秒的手动取消（含真实 DSH turn/end aborted）和 aborted/cancelled 状态都不通知', () => {
+  const ctx = fakeCtx(), events = []
+  let now = 0
+  watchAgents(ctx, { event: (kind) => events.push(kind) }, { info: () => ({}), now: () => now })
+  for (const status of ['idle', 'cancelled', 'aborted']) {
+    const agent = {}
+    ctx.emit('agent/status', { agent, status: 'running' })
+    now += DONE_MIN_MS + 100
+    if (status === 'idle') ctx.emit('agent/error', { agent, error: new DOMException('Stopped', 'AbortError') })
+    ctx.emit('agent/status', { agent, status })
+  }
+  // 真实 DSH 0.2.2 / 0.2.3 手动取消：只发 session/event(turn/end aborted)，然后 agent/status 变 idle
+  const session = { id: 'sess-abort' }
+  const agent = { session }
+  ctx.emit('agent/status', { agent, status: 'running' })
+  now += DONE_MIN_MS + 500
+  ctx.emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+  ctx.emit('agent/status', { agent, status: 'idle' })
+  assert.deepEqual(events, [])
+
+  // 同一会话下一轮正常完成仍会推送
+  ctx.emit('agent/status', { agent, status: 'running' })
+  now += DONE_MIN_MS + 500
+  ctx.emit('session/event', session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  ctx.emit('agent/status', { agent, status: 'idle' })
+  assert.deepEqual(events, ['done'])
+})
+
+test('发送失败可立即重试，小时额度只算成功，批准和提问有独立额度', async () => {
+  let fail = true, attempts = 0, now = 0
+  const { pusher } = harness({ url: 'https://ntfy.sh/t' }, { now: () => now, fetchImpl: async () => {
+    attempts++
+    if (fail) throw new Error('offline')
+    return new Response('{}')
+  } })
+  for (let i = 0; i < 42; i++) assert.equal(await pusher.event('done', { session: 'same' }), false)
+  fail = false
+  for (let i = 0; i < 40; i++) assert.ok(await pusher.event(i % 2 ? 'error' : 'done', { session: 'a' + i }))
+  assert.equal(await pusher.event('tunnelChanged'), false)
+  for (let i = 0; i < 40; i++) assert.ok(await pusher.event(i % 2 ? 'approval' : 'question', { session: 'b' + i }))
+  assert.equal(await pusher.event('approval', { session: 'extra' }), false)
+  assert.equal(attempts, 122)
+  now += 3600000
+  assert.ok(await pusher.event('tunnelChanged'))
+})
+
+test('会话直达正确编码，隧道变更通知中英文不含网址或配对码', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshm-notify-'))
+  const store = createStore({ dir })
+  const sent = []
+  const mobile = createMobile({ store, binDir: dir, upstream: {}, deps: {
+    fetch: async (_url, init) => { sent.push(JSON.parse(init.body)); return new Response('{}') },
+  } })
+  t.after(async () => { await mobile.shutdown(); fs.rmSync(dir, { recursive: true, force: true }) })
+  await mobile.act({ action: 'tunnelConfig', mode: 'custom', customUrl: 'https://mobile.example.org/path' })
+  await mobile.act({ action: 'enable', on: true })
+  await mobile.act({ action: 'push', url: 'https://ntfy.sh/t', lang: 'zh' })
+  await mobile.pusher.event('approval', { session: 'a/b?新', tool: 'x' })
+  assert.equal(sent[0].click, 'https://mobile.example.org/#dshm-session=a%2Fb%3F%E6%96%B0')
+  await mobile.pusher.event('tunnelChanged')
+  assert.equal(sent[1].title, 'DSH：外网地址已换')
+  assert.equal(sent[1].message, '外网地址已更新，请回电脑重新扫码配对')
+  assert.equal(sent[1].click, undefined)
+  assert.deepEqual(message('tunnelChanged', {}, false), { title: 'DSH: remote address changed', body: 'The remote address changed. Scan the new QR code on your computer.', url: '' })
+  assert.ok(!JSON.stringify(sent).includes(store.currentCode().value))
 })
