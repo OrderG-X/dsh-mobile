@@ -38,9 +38,10 @@
 |---|---|
 | 📱 **Scan and go** | No app, no account. Point the phone camera at the QR code and the phone browser opens the same DSH as your computer. |
 | 🔄 **Same sessions, live** | A message sent from the phone shows up on the computer at once; you see the model's progress on the phone as it happens. |
-| 🌍 **Works anywhere** | Goes through a free Cloudflare tunnel (HTTPS): the same link at home or on mobile data outside. Set up automatically when you flip the switch. |
-| 🔔 **Buzz when done or waiting** | Paste a Bark / ntfy / Telegram / chat-bot address and the phone buzzes when a task finishes or waits for your approval; tap the notification to open DSH. |
-| 🔐 **Only your paired phones** | Each QR code works once and expires in 10 minutes; every phone gets its own credential, which you can revoke at any time. |
+| 🌍 **Works anywhere** | Starts a free Cloudflare tunnel (HTTPS) automatically; you can also switch to a Cloudflare Named Tunnel (fixed domain) or your own HTTPS URL (Tailscale / Caddy / reverse proxy) so the address survives reboots. |
+| 🔔 **Buzz when done or waiting** | Paste a Bark / ntfy / Telegram / chat-bot address and the phone buzzes when a task finishes or waits for your approval; tap the notification to jump straight to that session. |
+| ☕ **Stay awake during tasks** | Prevents idle sleep while tasks are running (macOS, Windows and Linux) so long runs don't drop; closing a laptop lid still sleeps. |
+| 🔐 **Only your paired phones** | Each QR code works once and expires in 10 minutes; every phone gets its own credential you can rename or revoke, and phones can sign themselves out too. |
 
 ## Install
 
@@ -71,10 +72,10 @@ While a phone is connected, the phone button in the header shows a green dot. If
 
 Don't want to keep checking? Paste an address under "Push to phone" on the Mobile page and DSH pushes a message when:
 
-- **a task finishes** (only runs longer than 30 seconds, so quick back-and-forth stays quiet; a run that stops with an error counts too)
+- **a task finishes** (only runs longer than 30 seconds, so quick back-and-forth and manual cancellations stay quiet; a run that stops with an error counts too)
 - **DSH waits for your approval or answer** (the card still shows in DSH as usual; the notification never decides for you)
 
-Tap "Send a test" and you're done once the phone buzzes. Each kind can be turned off. Notifications carry only the session title and status, never conversation content.
+Tap "Send a test" and you're done once the phone buzzes. Each kind can be turned off. Notifications carry only the session title and status, never conversation content; tapping one jumps straight to that session.
 
 | Service | Where to get the address |
 |---|---|
@@ -101,13 +102,14 @@ The plugin runs a small gateway inside DSH (port 18765 by default) and forwards 
 <details>
 <summary><b>Technical details</b></summary>
 
-- DSH desktop's web UI requires a login. Inside the DSH process the gateway trades the launch token for a session cookie and attaches it for the phone; that cookie never reaches the phone.
+- DSH desktop's web UI requires a login: supports both DSH 0.2.2 (trades the launch token for a session cookie) and DSH 0.2.3+ (registers a dedicated authentication provider and owner Peer); host credentials never reach the phone.
 - The phone's own credential is issued by the gateway (HttpOnly, SameSite=Strict). Only its hash is stored on disk. A credential only works on the path it was paired on: one paired over Wi-Fi (plain HTTP) is refused on the outside tunnel.
-- The Mobile settings (switch, QR code, paired phones) can only be managed in DSH on the computer; a phone cannot read the pairing code.
+- The Mobile settings (switch, QR code, outside connection, paired phones) can only be managed in DSH on the computer; a phone cannot read the pairing code and only sees its own connection card (reconnect / sign out).
 - The local network is plain HTTP, which lacks some "secure context" browser APIs; the gateway adds the one DSH needs.
 - When a live connection is idle, the gateway sends keepalive pings toward the phone so tunnels and carriers don't drop it.
-- Outside access uses `cloudflared tunnel --url` (a trycloudflare.com quick tunnel): Cloudflare forwards HTTPS traffic to the gateway on your computer, and the gateway's pairing still guards the door.
-- To keep the address, the tunnel keeps running in the background when DSH quits (it uses almost nothing) and is picked up again next time; turning off phone access stops it.
+- Outside access defaults to `cloudflared tunnel --url` (a trycloudflare.com quick tunnel), and optionally supports a Cloudflare Named Tunnel (started via a 0600 temporary token file cleaned up on exit) or your own HTTPS reverse proxy (Tailscale Serve / Caddy); the gateway's pairing still guards the door.
+- In quick tunnel mode, the tunnel keeps running in the background when DSH quits (it uses almost nothing) and is picked up again next time; turning off phone access stops it. Named tunnel mode stops cleanly when DSH quits.
+- Keep-awake uses built-in OS tools (`caffeinate` on macOS, `systemd-inhibit` on Linux, `SetThreadExecutionState` on Windows) with zero extra dependencies.
 
 </details>
 
@@ -122,7 +124,7 @@ A paired phone can make DSH work on this computer, just like sitting at it. So:
 | Public Wi-Fi | Same-Wi-Fi mode is plain HTTP; use the outside code (HTTPS) instead |
 | Not using it | Turn off "Allow phone access"; the gateway stops listening |
 
-Data lives in `~/.dsh/dsh-mobile/`: `state.json` (switches), `devices.json` (paired phones, 0600), `mobile.log`, `tunnel.json` and `cloudflared.log` (outside tunnel), and `bin/cloudflared` if downloaded.
+Data lives in `~/.dsh/dsh-mobile/`: `state.json` (switches and connection settings, 0600), `devices.json` (paired phones, 0600), `mobile.log`, `tunnel.json` and `cloudflared.log` (outside tunnel), and `bin/cloudflared` if downloaded.
 
 ## FAQ
 
@@ -136,7 +138,7 @@ No. Scan with the phone camera and it opens in the phone browser.
 <details>
 <summary><b>Do I have to scan again after a restart?</b></summary>
 
-Not after restarting DSH. After the computer restarts, phone access is turned off, or the plugin is disabled or uninstalled in DSH, the outside address changes and you scan once more.
+Not after restarting DSH. With the free quick tunnel, restarting the computer, turning off phone access, or disabling/uninstalling the plugin changes the address and requires one rescan. If you want a permanent address across reboots, open **Outside access** and switch to **Cloudflare fixed domain** or **Your own HTTPS URL** (point your tunnel or reverse proxy to the local target shown in settings, `http://127.0.0.1:<port>`, and preserve the original `Host` header plus `X-Forwarded-Proto: https` for custom proxies).
 
 </details>
 
@@ -175,7 +177,7 @@ Yes. Save a PNG on the computer as `~/.dsh/dsh-mobile/icon.png` (on Windows `%US
 <details>
 <summary><b>Does it work while the computer sleeps?</b></summary>
 
-No. Nothing works while the computer sleeps or DSH is closed.
+No. Nothing works once the computer is asleep or DSH is closed. The plugin keeps the computer from idling to sleep while tasks are running by default (or always, configurable in settings), though closing a laptop lid still puts it to sleep.
 
 </details>
 

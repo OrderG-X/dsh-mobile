@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createTunnel, assetFor, killStale, downloadCloudflared, cloudflaredCmdMatches } from '../lib/tunnel.js'
+import { createTunnel, assetFor, killStale, downloadCloudflared, cloudflaredCmdMatches, isCloudflared } from '../lib/tunnel.js'
 
 // 假的 cloudflared：进程 + 它的本机状态接口（/quicktunnel、/ready）+ 进程表
 function fakeWorld() {
@@ -46,6 +46,7 @@ function fakeWorld() {
     verify: () => true,
     kill: (pid) => { killed.push(pid); alive.delete(pid) },
     pollMs: 5,
+    onlineCheck: async () => true,
     ...extra,
   })
   return { kids, metrics, alive, killed, opts, metricsPort }
@@ -325,4 +326,135 @@ test('下载 cloudflared 时写盘出错 / 正文中途断了：报错（不卡�
   } finally {
     process.off('uncaughtException', onUncaught)
   }
+})
+
+test('named 只用 0600 token 文件，ready 后才报固定地址，退出时删除令牌文件并终止进程', async (t) => {
+  const dir = tmp()
+  const w = fakeWorld()
+  const domain = 'https://dsh.example.org'
+  const token = 'sample-tunnel-token-never-in-argv'
+  const tunnel = createTunnel(w.opts(dir, { config: () => ({ mode: 'named', domain, token }) }))
+  t.after(() => { tunnel.stop(); fs.rmSync(dir, { recursive: true, force: true }) })
+  tunnel.start()
+  await until(() => w.kids.length)
+  const [c] = w.kids
+  const file = path.join(dir, 'cloudflared.token')
+  assert.deepEqual(c.args.slice(-3), ['run', '--token-file', file])
+  assert.ok(!c.args.includes('--url'))
+  assert.ok(!c.args.join(' ').includes(token))
+  assert.ok(!JSON.stringify(readRec(dir)).includes(token))
+  assert.equal(fs.readFileSync(file, 'utf8'), token)
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  assert.equal(c.opts.detached, false)
+  assert.equal(tunnel.status.state, 'starting')
+  const metrics = w.metricsPort(c)
+  const cmd = ['/usr/bin/cloudflared', ...c.args].join(' ')
+  assert.equal(cloudflaredCmdMatches(cmd, { tokenFile: file, metrics }), true)
+  assert.equal(cloudflaredCmdMatches(cmd, { tokenFile: file + 'bad', metrics }), false)
+  w.metrics.set(metrics, { ready: true })
+  await until(() => tunnel.status.state === 'on')
+  assert.equal(tunnel.status.url, domain)
+  assert.equal(tunnel.detach(), false)
+  assert.equal(w.alive.has(c.pid), false)
+  assert.equal(fs.existsSync(file), false)
+})
+
+test('离线多次探测不重建 quick，联网恢复后才累计连续失败；接管时离线暂停就绪超时', async (t) => {
+  const dir = tmp()
+  const w = fakeWorld()
+  let online = false, probes = 0
+  const tun = createTunnel(w.opts(dir, { watchMs: 5, staleChecks: 3, onlineCheck: async () => { probes++; return online } }))
+  t.after(() => { tun.stop(); fs.rmSync(dir, { recursive: true, force: true }) })
+  tun.start()
+  await until(() => w.kids.length)
+  const m = { ready: true, hostname: 'kept.trycloudflare.com' }
+  w.metrics.set(w.metricsPort(w.kids[0]), m)
+  await until(() => tun.status.state === 'on')
+  m.ready = false
+  await until(() => probes >= 5)
+  assert.equal(tun.status.url, 'https://kept.trycloudflare.com')
+  // 模拟 DSH 重启在离线状态下接管旧快速隧道：超过 readyMs 仍保留进程，联网后顺利恢复
+  tun.detach()
+  let adoptProbes = 0
+  const tun2 = createTunnel(w.opts(dir, {
+    readyMs: 25, pollMs: 5, watchMs: 5, staleChecks: 3,
+    onlineCheck: async () => { adoptProbes++; return online },
+  }))
+  t.after(() => tun2.stop())
+  tun2.start()
+  await until(() => adoptProbes >= 2)
+  assert.equal(w.alive.has(w.kids[0].pid), true, '离线接管超时不杀旧隧道')
+  online = true
+  m.ready = true
+  await until(() => tun2.status.state === 'on')
+  assert.equal(tun2.status.url, 'https://kept.trycloudflare.com')
+  m.ready = false
+  const before = adoptProbes
+  await until(() => tun2.status.state === 'error')
+  assert.equal(adoptProbes - before, 3)
+})
+
+test('下载限制涵盖响应头、正文与无长度传输，坏归档不影响已安装二进制', async (t) => {
+  const dir = tmp()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const target = path.join(dir, process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
+  fs.writeFileSync(target, 'already installed')
+  const asset = { name: 'test.tgz', tgz: true }
+  for (const [fetchImpl, expected] of [
+    [() => new Promise(() => {}), /timed out/],
+    [() => new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(1)) } })), /timed out|abort/i],
+    [() => new Response('x', { headers: { 'content-length': '10' } }), /size limit/],
+    [() => new Response('abcdefghij'), /size limit/],
+    [() => new Response('bad'), /tar|gzip|archive/i],
+  ]) {
+    let signal
+    await assert.rejects(downloadCloudflared(dir, { asset, maxBytes: 5, timeoutMs: expected.source.includes('timed out') ? 50 : 2000,
+      fetchImpl: (_url, init) => { signal = init.signal; return fetchImpl() },
+    }), expected)
+    assert.ok(signal.aborted)
+    assert.deepEqual(fs.readdirSync(dir), [path.basename(target)])
+    assert.equal(fs.readFileSync(target, 'utf8'), 'already installed')
+  }
+})
+
+test('Windows 严格核对 PID 对应的整条命令，CIM 失败或返回空一律跳过绝不盲杀；Linux 支持含空格路径', () => {
+  const pid = 4321
+  const expect = { metrics: 123, target: 'http://127.0.0.1:45' }
+  const logs = []
+  const runWin = (exec) => isCloudflared(pid, expect, { platform: 'win32', exec, log: (m) => logs.push(m) })
+  const cmd = '"C:\\Program Files\\cloudflared.exe" tunnel --metrics 127.0.0.1:123 --url http://127.0.0.1:45'
+  assert.ok(runWin(() => cmd))
+  assert.equal(runWin(() => cmd.replace(':123', ':124')), false)
+  // CIM 成功但输出为空，或 CIM 失败（超时/权限不足）时一律 fail-closed，绝不跌落到 tasklist 按进程名盲杀
+  let tasklistCalls = 0
+  assert.equal(runWin((name) => {
+    if (name === 'powershell.exe') return '   \r\n'
+    tasklistCalls++
+    return '"cloudflared.exe","4321","Console"'
+  }), false)
+  assert.equal(runWin((name) => {
+    if (name === 'tasklist') { tasklistCalls++; return '"cloudflared.exe","4321","Console"' }
+    throw new Error('CIM timeout')
+  }), false)
+  assert.equal(tasklistCalls, 0)
+  assert.ok(logs.some((m) => m.includes('CIM timeout')))
+
+  // Linux 上 comm= 仅文件名、command= 带含空格完整路径
+  const linuxExec = (_bin, args) => args.includes('comm=')
+    ? 'cloudflared\n'
+    : '/home/John Doe/.dsh/dsh-mobile/bin/cloudflared tunnel --metrics 127.0.0.1:123 --url http://127.0.0.1:45\n'
+  assert.equal(isCloudflared(pid, expect, { platform: 'linux', exec: linuxExec }), true)
+})
+
+test('旧版 cloudflared 不支持 --token-file 时给出明确升级提示', async (t) => {
+  const dir = tmp()
+  const w = fakeWorld()
+  const tun = createTunnel(w.opts(dir, { config: () => ({ mode: 'named', domain: 'https://dsh.example.org', token: 'tok' }) }))
+  t.after(() => { tun.stop(); fs.rmSync(dir, { recursive: true, force: true }) })
+  tun.start()
+  await until(() => w.kids.length)
+  fs.writeFileSync(path.join(dir, 'cloudflared.log'), 'Incorrect Usage: flag provided but not defined: -token-file\n')
+  w.kids[0].emit('exit', 1)
+  await until(() => tun.status.state === 'error')
+  assert.match(tun.status.error, /2025\.4\.0/)
 })

@@ -4,14 +4,15 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
+import { EventEmitter, once } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createStore } from '../lib/store.js'
-import { createGateway, COOKIE, upstreamHeaders, downstreamHeaders, phoneCookies, sameOrigin, wsTracker, shouldGzip, internalPath } from '../lib/gateway.js'
+import { createGateway, COOKIE, upstreamHeaders, downstreamHeaders, phoneCookies, sameOrigin, wsTracker, shouldGzip, internalPath, viaOf, streamEvents } from '../lib/gateway.js'
 import crypto from 'node:crypto'
 import zlib from 'node:zlib'
-import { BOOT_TAG, injectBoot } from '../lib/pages.js'
+import { BOOT_JS, BOOT_TAG, PAIR_PAGE, injectBoot } from '../lib/pages.js'
 import { iconPng } from '../lib/icon.js'
 
 const TOKEN = 'launch-token-xyz'
@@ -87,7 +88,7 @@ function fakeDsh() {
   return {
     server,
     seen,
-    rotate() { secret = 'v2' },
+    rotate() { secret = 'v' + (Number(secret.slice(1)) + 1) },
     listen: () => new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address().port))),
   }
 }
@@ -673,4 +674,267 @@ test('默认图标：不透明、四角是背景色、中间是白色机身', ()
   const corner = px(0, 0)
   assert.ok(corner[2] > 200 && corner[0] < 120, `左上角是蓝的 ${corner}`)
   assert.deepEqual(px(32, 13).slice(0, 3), [255, 255, 255]) // 机身上边框
+})
+
+test('仅信任本机反代的 HTTPS 头，两代认证都剥离手机提交的网关凭证', () => {
+  for (const headers of [{ 'x-forwarded-proto': 'https' }, { forwarded: 'for=client;proto="https"' }, { 'x-forwarded-host': 'device.test' }, { 'cf-ray': 'x' }]) {
+    assert.equal(viaOf({ headers, socket: { remoteAddress: '::1' } }), 'tunnel')
+    assert.equal(viaOf({ headers, socket: { remoteAddress: '192.168.0.1' } }), 'lan')
+  }
+  assert.equal(viaOf({ headers: { 'x-forwarded-host': 'device.test', 'x-forwarded-proto': 'http' }, socket: { remoteAddress: '127.0.0.1' } }), 'local')
+  const req = { headers: { 'X-Dsh-Mobile-Auth': 'from-phone', cookie: 'pref=1; dsh-auth-1=bad' } }
+  for (const upgrade of [true, false]) {
+    const legacy = upstreamHeaders(req, 1, 'dsh-auth-x=owned', { upgrade })
+    assert.ok(!Object.values(legacy).includes('from-phone'))
+    assert.equal(legacy.cookie, 'pref=1; dsh-auth-x=owned')
+    const modern = upstreamHeaders(req, 1, 'dsh-auth-x=old', { upgrade, authHeader: { 'x-dsh-mobile-auth': 'from-gateway' } })
+    assert.equal(modern['x-dsh-mobile-auth'], 'from-gateway')
+    assert.equal(modern.cookie, 'pref=1')
+  }
+})
+
+test('SSE 慢读端暂停上游，drain 后恢复，等待 drain 时断开会清理心跳和监听', async () => {
+  const up = new EventEmitter(), res = new EventEmitter()
+  const writes = []
+  let pauses = 0, resumes = 0, destroyed = false
+  up.pause = () => { pauses++ }
+  up.resume = () => { resumes++ }
+  up.destroy = () => { destroyed = true }
+  res.write = (c) => { writes.push(c); return false }
+  streamEvents(up, res, { pingMs: 5 })
+  up.emit('data', Buffer.from('data: first\n\n'))
+  assert.equal(pauses, 1)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(writes.length, 1)
+  res.emit('drain')
+  assert.equal(resumes, 1)
+  up.emit('data', Buffer.from('data: second\n\n'))
+  res.emit('close')
+  assert.equal(destroyed, true)
+  assert.equal(res.listenerCount('drain'), 0)
+  assert.equal(up.listenerCount('data'), 0)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(writes.length, 2)
+})
+
+test('只有完整 101 才算在线，TCP 连上但未收完头仍会超时', async (t) => {
+  const { port, pair, dsh, gw } = await setup(t, { handshakeMs: 180 })
+  const c = await pair()
+  dsh.server.removeAllListeners('upgrade')
+  const upgrading = once(dsh.server, 'upgrade')
+  const first = wsConnect(port, c)
+  const [, up] = await upgrading
+  up.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(gw.online(idOf(c)), false)
+  const incomplete = await first
+  assert.doesNotMatch(incomplete.head, /\r\n\r\n/)
+  assert.equal(gw.online(idOf(c)), false)
+  up.destroy()
+  const next = once(dsh.server, 'upgrade')
+  const second = wsConnect(port, c)
+  const [, complete] = await next
+  complete.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n')
+  const accepted = await second
+  assert.equal(gw.online(idOf(c)), true)
+  complete.destroy()
+  accepted.s.destroy()
+})
+
+test('WS 上游拒绝缓存的旧 Cookie 后，下次重连重新换证', async (t) => {
+  const { port, dsh, pair, gw } = await setup(t)
+  const c = await pair()
+  await request(port, { path: '/api/echo', headers: { cookie: c } })
+  const original = dsh.server.listeners('upgrade')[0]
+  for (const status of [401, 403]) {
+    dsh.rotate()
+    dsh.server.removeAllListeners('upgrade')
+    dsh.server.once('upgrade', (_req, socket) => socket.end(`HTTP/1.1 ${status} Denied\r\n\r\n`))
+    const no = await wsConnect(port, c)
+    assert.match(no.head, new RegExp(String(status)))
+    assert.equal(gw.online(idOf(c)), false)
+    dsh.server.on('upgrade', original)
+    const yes = await wsConnect(port, c)
+    assert.match(yes.head, /101/)
+    const closed = once(yes.s, 'close')
+    gw.kick(idOf(c))
+    await closed
+    no.s.destroy()
+  }
+  assert.equal(dsh.seen.filter((r) => r.url.includes('?token=')).length, 3)
+})
+
+test('手机在 Cookie 等待期断开后不再向上游建立 WS', async (t) => {
+  const { port, dsh, pair, gw } = await setup(t)
+  const c = await pair()
+  dsh.server.removeAllListeners('request')
+  const minting = once(dsh.server, 'request')
+  let upgrades = 0
+  dsh.server.on('upgrade', () => { upgrades++ })
+  const s = net.connect(port, '127.0.0.1')
+  await once(s, 'connect')
+  s.write(`GET /api/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: ${c}\r\n\r\n`)
+  const [, res] = await minting
+  const closed = once(s, 'close')
+  s.destroy()
+  await closed
+  await new Promise((r) => setTimeout(r, 20))
+  res.writeHead(303, { 'set-cookie': 'dsh-auth-mint=credential' })
+  res.end()
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(upgrades, 0)
+  assert.equal(gw.online(idOf(c)), false)
+})
+
+test('通知直达会话：PAIR_PAGE 和 BOOT_JS 保存并清理 dshm-session，保留其他 hash 参数', async () => {
+  const vm = await import('node:vm')
+  const makeEnv = (hash) => {
+    const store = new Map()
+    const replaced = []
+    const events = []
+    const listeners = new Map()
+    const loc = { pathname: '/', search: '', hash, replace: () => {} }
+    const win = {
+      crypto: { randomUUID: () => 'u' },
+      location: loc,
+      navigator: { language: 'zh-CN', userAgent: 'Mozilla/5.0' },
+      sessionStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+      history: { state: { keep: 1 }, replaceState: (st, _t, url) => { replaced.push({ st, url }); loc.hash = url.includes('#') ? url.slice(url.indexOf('#')) : '' } },
+      CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail } },
+      dispatchEvent: (e) => events.push(e),
+      addEventListener: (k, fn) => { const a = listeners.get(k) || []; a.push(fn); listeners.set(k, a) },
+      matchMedia: () => ({ matches: false }),
+      document: {
+        documentElement: { setAttribute: () => {}, appendChild: () => {} },
+        head: { appendChild: () => {} },
+        createElement: () => ({ setAttribute: () => {}, textContent: '' }),
+        addEventListener: () => {},
+        getElementById: () => ({ textContent: '', hidden: false }),
+      },
+      fetch: () => Promise.resolve({ ok: false, json: () => Promise.resolve({}) }),
+    }
+    win.window = win
+    return { win, store, replaced, events, listeners, loc }
+  }
+
+  // BOOT_JS：保留其他 hash 参数和 history.state，支持初始加载与 hashchange
+  const b = makeEnv('#keep=1&dshm-session=sess%2F42')
+  vm.runInNewContext(BOOT_JS, b.win)
+  assert.equal(b.store.get('dshm.targetSession'), 'sess/42')
+  assert.equal(b.replaced.at(-1).url, '/#keep=1')
+  assert.deepEqual(b.replaced.at(-1).st, { keep: 1 })
+  assert.equal(b.events.at(-1)?.type, 'dshm:session')
+  assert.equal(b.events.at(-1)?.detail, 'sess/42')
+
+  b.loc.hash = '#dshm-session=next_99'
+  for (const fn of b.listeners.get('hashchange') || []) fn()
+  assert.equal(b.store.get('dshm.targetSession'), 'next_99')
+  assert.equal(b.replaced.at(-1).url, '/')
+  assert.equal(b.events.at(-1)?.detail, 'next_99')
+
+  // PAIR_PAGE：配对前先把 dshm-session 存进 sessionStorage；无 #pair= 时先同源查 /__dshm/me 避免跨站通知误弹配对页
+  const script = /<script>([\s\S]*?)<\/script>/.exec(PAIR_PAGE)?.[1]
+  assert.ok(script)
+  const p = makeEnv('#pair=ABCDEFGH12345678&dshm-session=from-pair')
+  vm.runInNewContext(script, p.win)
+  assert.equal(p.store.get('dshm.targetSession'), 'from-pair')
+
+  const p2 = makeEnv('#dshm-session=from-web-notify')
+  let redirected = ''
+  p2.loc.replace = (u) => { redirected = u }
+  p2.win.fetch = (u) => Promise.resolve({ ok: u === '/__dshm/me', json: () => Promise.resolve({ device: { id: 'd1' } }) })
+  vm.runInNewContext(script, p2.win)
+  await new Promise((r) => setImmediate(r))
+  assert.equal(p2.store.get('dshm.targetSession'), 'from-web-notify')
+  assert.equal(redirected, '/')
+})
+
+test('internalPath 拦住双斜杠、百分号编码、大小写和反斜杠绕过，WS 非法路径默认拒绝', async (t) => {
+  const { port, dsh, pair } = await setup(t)
+  const c = await pair()
+  const attacks = [
+    '//dsh-mobile/panel',
+    '/%64sh-mobile/panel',
+    '/dsh-mobile%2fpanel',
+    '/dsh%2dmobile/panel',
+    '/%2564sh-mobile/panel',
+    '/dsh-mobile/../dsh-mobile/panel',
+    '/DSH-MOBILE/panel',
+    '/\\dsh-mobile/panel',
+    '/%ZZ/panel',
+  ]
+  for (const p of attacks) {
+    assert.equal(internalPath(p), true, `internalPath should block ${p}`)
+    const r = await request(port, { path: p, headers: { cookie: c } })
+    assert.ok(r.status === 400 || r.status === 403, `HTTP ${p} got ${r.status}`)
+    const s = net.connect(port, '127.0.0.1')
+    await once(s, 'connect')
+    s.write(`GET ${p} HTTP/1.1\r\nHost: 192.168.1.5:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: ${c}\r\n\r\n`)
+    const [head] = await once(s, 'data')
+    assert.match(head.toString(), /^HTTP\/1\.1 (400|401) /, `WS ${p} got ${head.toString().slice(0, 40)}`)
+    s.destroy()
+  }
+  assert.equal(dsh.seen.filter((r) => /dsh-mobile|panel/i.test(r.url)).length, 0)
+  // 合法的 %25（如文件名 100%.txt 编码成 100%25.txt）和查询串里的 Windows 路径反斜杠都能正常转给上游
+  const okPct = await request(port, { path: '/api/files/100%25.txt', headers: { cookie: c } })
+  assert.equal(okPct.status, 404)
+  assert.ok(dsh.seen.some((r) => r.url === '/api/files/100%25.txt'))
+  const okWinQuery = await request(port, { path: '/api/echo?path=C:\\work\\notes.txt', headers: { cookie: c } })
+  assert.equal(okWinQuery.status, 200)
+})
+
+test('手机登出在 HTTPS 下清 Secure Cookie，写盘失败仍返回 200 并清 Cookie；自有反代 Host 兜底判为 tunnel；仅 Wi-Fi 拦截外网流量', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshm-logout-'))
+  const store = createStore({ dir })
+  const dsh = await fakeDsh()
+  let tunnelAllowed = true
+  const gw = createGateway({
+    store,
+    upstream: { port: () => dsh.port, authUrl: () => undefined },
+    customHost: () => 'custom.example.org',
+    allowTunnel: () => tunnelAllowed,
+  })
+  const port = await gw.start(0)
+  t.after(async () => { await gw.stop(); dsh.server.close(); fs.rmSync(dir, { recursive: true, force: true }) })
+
+  // 模拟 bare nginx proxy_pass 没传 X-Forwarded-Proto，但 Host 是已配置的 custom HTTPS 域名
+  const fakeReq = { socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'custom.example.org' } }
+  assert.equal(viaOf(fakeReq, 'custom.example.org'), 'tunnel')
+  assert.equal(viaOf(fakeReq, ''), 'local')
+
+  const code = store.currentCode().value
+  const pairRes = await request(port, {
+    method: 'POST', path: '/__dshm/pair',
+    headers: { host: 'custom.example.org', origin: 'https://custom.example.org', 'content-type': 'application/json' },
+    body: JSON.stringify({ code }),
+  })
+  assert.equal(pairRes.status, 200)
+  const setCookie = String(pairRes.headers['set-cookie'] || '')
+  assert.match(setCookie, /;\s*Secure\b/)
+  const cookie = setCookie.split(';')[0]
+
+  // 切到「仅同一 Wi-Fi」（allowTunnel=false）后，保留 X-Forwarded-Proto: https 的自有反代请求、配对和 WS 一律 403
+  tunnelAllowed = false
+  assert.equal((await request(port, { path: '/api/echo', headers: { host: 'custom.example.org', 'x-forwarded-proto': 'https', cookie } })).status, 403)
+  assert.equal((await request(port, { method: 'POST', path: '/__dshm/pair', headers: { host: 'custom.example.org', origin: 'https://custom.example.org', 'x-forwarded-proto': 'https', 'content-type': 'application/json' }, body: '{"code":"x"}' })).status, 403)
+  const wsBlocked = net.connect(port, '127.0.0.1')
+  await once(wsBlocked, 'connect')
+  wsBlocked.write(`GET /api/ws HTTP/1.1\r\nHost: custom.example.org\r\nX-Forwarded-Proto: https\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: ${cookie}\r\n\r\n`)
+  const [wsHead] = await once(wsBlocked, 'data')
+  assert.match(wsHead.toString(), /^HTTP\/1\.1 403 /)
+  wsBlocked.destroy()
+  tunnelAllowed = true
+
+  // 制造写盘失败，/__dshm/logout 仍必须清内存、清 Secure Cookie、返回 200 并附带 persistError
+  const blocker = path.join(dir, `devices.json.${process.pid}.tmp`)
+  fs.mkdirSync(blocker)
+  t.after(() => { try { fs.rmdirSync(blocker) } catch {} })
+  const out = await request(port, {
+    method: 'POST', path: '/__dshm/logout',
+    headers: { host: 'custom.example.org', origin: 'https://custom.example.org', cookie },
+  })
+  assert.equal(out.status, 200)
+  assert.ok(JSON.parse(out.text).persistError)
+  assert.match(String(out.headers['set-cookie'] || ''), /Max-Age=0.*Secure/)
+  assert.equal(store.check(cookie.split('=')[1], { via: 'tunnel' }), null)
 })
