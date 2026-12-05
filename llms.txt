@@ -1,0 +1,45 @@
+# DSH Mobile (dsh-mobile)
+
+> DeepSeek Harness (DSH) plugin that puts the DSH on your computer into your phone's browser: scan a QR code, then follow running tasks, reply and approve from the phone. No app, no account; a free Cloudflare tunnel makes it work on mobile data.
+
+- Repository: https://github.com/OrderG-X/dsh-mobile
+- npm package: https://www.npmjs.com/package/@orderg-x/dsh-mobile (current: 0.5.0)
+- Release tarball: https://github.com/OrderG-X/dsh-mobile/releases/latest/download/dsh-mobile.tgz
+- Latest release: https://github.com/OrderG-X/dsh-mobile/releases/latest
+- License: MIT · Author: OrderG-X (https://github.com/OrderG-X)
+
+## What it is
+
+A DSH plugin (插件) that runs a small gateway inside DSH (default port 18765) and forwards the phone's requests to DSH's own web UI on the computer. Pairing is a one-time QR code; each phone then gets its own credential that can be renamed or revoked. By default a free Cloudflare quick tunnel (HTTPS) is set up automatically, so the phone works away from home; a Cloudflare Named Tunnel (fixed domain) or your own HTTPS reverse proxy (Tailscale Serve / Caddy) can be used instead. The phone runs the official DSH web UI: same sessions and settings as the computer, no separate app.
+
+## Quick install (安装)
+
+1. DSH → Plugins (插件) → Add plugin (添加插件) → enter `@orderg-x/dsh-mobile` → restart DSH.
+2. On the computer, open the phone button in a session header (or DSH → Plugins → Mobile) and turn on "Allow phone access".
+3. Scan the QR code with the phone camera; later just reopen the same address (add it to the home screen).
+
+The package name is `@orderg-x/dsh-mobile` (`dsh-mobile` on npm belongs to someone else). If npm's official registry is unreachable, DSH falls back to the npmmirror mirror. Requires macOS, Windows or Linux.
+
+## What you get (核心能力)
+
+- The same sessions live: messages sent from the phone appear on the computer, and model progress shows up on the phone as it happens.
+- Reply and approve from the phone; approval cards still appear in DSH.
+- Optional push notifications when a task finishes (runs longer than 30 seconds) or waits for approval: Bark, ntfy, ServerChan, Feishu / WeCom / DingTalk bots, Telegram, or any generic webhook (`title`, `body`, `url`).
+- Keep-awake while tasks run, using built-in OS tools (`caffeinate`, `systemd-inhibit`, `SetThreadExecutionState`); closing a laptop lid still sleeps.
+- Per-device credentials: rename or revoke a phone, and a phone can sign itself out. Turning off phone access stops the gateway.
+
+## Key points
+
+- QR code works once and expires in 10 minutes; a lost phone is disconnected as soon as you remove it.
+- Phone credentials are issued by the gateway (HttpOnly, SameSite=Strict) and only their hash is stored on disk; host credentials never reach the phone.
+- A credential only works on the path it was paired on: one paired over Wi-Fi (plain HTTP) is refused on the outside tunnel.
+- Mobile settings (switch, QR code, outside connection, paired phones) are managed only in DSH on the computer; the phone cannot read the pairing code.
+- Default outside access is `cloudflared tunnel --url` (trycloudflare.com); the quick tunnel's address changes after a reboot or when phone access is toggled, while a named tunnel or your own HTTPS URL keeps it stable.
+- Data lives in `~/.dsh/dsh-mobile/`: `state.json` and `devices.json` (0600), `mobile.log`, `tunnel.json`, `cloudflared.log`, and `bin/cloudflared` if downloaded.
+- Several DSH versions supported: 0.2.2 (launch token → login cookie) and 0.2.3+ (own auth provider and owner Peer).
+
+## Docs
+
+- 中文 README: https://github.com/OrderG-X/dsh-mobile/blob/main/README.md
+- English README: https://github.com/OrderG-X/dsh-mobile/blob/main/README.en.md
+- Issues: https://github.com/OrderG-X/dsh-mobile/issues
