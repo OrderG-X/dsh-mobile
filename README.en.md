@@ -39,7 +39,7 @@
 | 📱 **Scan and go** | No app, no account. Point the phone camera at the QR code and the phone browser opens the same DSH as your computer. |
 | 🔄 **Same sessions, live** | A message sent from the phone shows up on the computer at once; you see the model's progress on the phone as it happens. |
 | 🌍 **Works anywhere** | Starts a free Cloudflare tunnel (HTTPS) automatically; you can also switch to a Cloudflare Named Tunnel (fixed domain) or your own HTTPS URL (Tailscale / Caddy / reverse proxy) so the address survives reboots. |
-| 🔔 **Buzz when done or waiting** | Paste a Bark / ntfy / Telegram / chat-bot address and the phone buzzes when a task finishes or waits for your approval; tap the notification to jump straight to that session. |
+| 🔔 **Native browser push** | Turn on zero-dependency Web Push right on your phone (iPhone Home Screen / Android Chrome / desktop browsers) with no extra app, or add Bark / ntfy / Telegram / chat-bot webhooks; tap to jump straight to that session. |
 | ☕ **Stay awake during tasks** | Prevents idle sleep while tasks are running (macOS, Windows and Linux) so long runs don't drop; closing a laptop lid still sleeps. |
 | 🔐 **Only your paired phones** | Each QR code works once and expires in 10 minutes; every phone gets its own credential you can rename or revoke, and phones can sign themselves out too. |
 
@@ -68,9 +68,14 @@ It is an npm package. When DSH installs by package name and can't reach the offi
 
 While a phone is connected, the phone button in the header shows a green dot. If you cannot scan, use "Copy link" and open it on the phone (works once, within 10 minutes).
 
-## Phone notifications (optional)
+## Phone notifications (native Web Push + webhooks)
 
-Don't want to keep checking? Paste an address under "Push to phone" on the Mobile page and DSH pushes a message when:
+Don't want to keep checking? `dsh-mobile` supports **native browser Web Push (recommended, zero third-party apps)** alongside **8 webhook push services** — use either or both:
+
+- **Native browser Web Push:** after pairing over HTTPS, turn it on from the pairing success screen or on the phone under **Plugins → Mobile** (on iPhone, add DSH to your Home Screen first — if the Home Screen app asks to pair, generate a **6-digit handoff code** in Safari; a fixed domain is recommended for long-term push).
+- **Third-party webhooks:** paste a Bark / ntfy / ServerChan / Feishu / WeCom / DingTalk / Telegram / custom webhook address under **Notifications** on your computer.
+
+DSH pushes a message (session title and status only, never conversation content; tapping opens that session) when:
 
 - **a task finishes** (only runs longer than 30 seconds, so quick back-and-forth and manual cancellations stay quiet; a run that stops with an error counts too)
 - **DSH waits for your approval or answer** (the card still shows in DSH as usual; the notification never decides for you)
@@ -124,7 +129,7 @@ A paired phone can make DSH work on this computer, just like sitting at it. So:
 | Public Wi-Fi | Same-Wi-Fi mode is plain HTTP; use the outside code (HTTPS) instead |
 | Not using it | Turn off "Allow phone access"; the gateway stops listening |
 
-Data lives in `~/.dsh/dsh-mobile/`: `state.json` (switches and connection settings, 0600), `devices.json` (paired phones, 0600), `mobile.log`, `tunnel.json` and `cloudflared.log` (outside tunnel), and `bin/cloudflared` if downloaded.
+Data lives in `~/.dsh/dsh-mobile/`: `state.json` (switches and connection settings, 0600), `devices.json` (paired phones, 0600), `vapid.json` (Web Push signing key, 0600), `push-subs.json` (Web Push subscriptions, 0600), `mobile.log`, `tunnel.json` and `cloudflared.log` (outside tunnel), and `bin/cloudflared` if downloaded.
 
 ## FAQ
 

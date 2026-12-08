@@ -3,6 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import net from 'node:net'
+import { createECDH, createHash, randomBytes } from 'node:crypto'
 import http from 'node:http'
 import { Readable } from 'node:stream'
 import { once } from 'node:events'
@@ -22,7 +23,7 @@ function freePort() {
   })
 }
 
-async function setup({ installed = false, supported = true, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshm-mobile-')) } = {}) {
+async function setup({ installed = false, supported = true, overrides = {}, log, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshm-mobile-')) } = {}) {
   const store = createStore({ dir })
   if (!store.state.port) store.setState({ port: await freePort() })
   const calls = { start: 0, stop: 0, detach: 0, download: 0 }
@@ -31,7 +32,7 @@ async function setup({ installed = false, supported = true, dir = fs.mkdtempSync
   let changed
   const deps = {
     createTunnel: ({ config, onChange }) => {
-      changed = (url) => { Object.assign(tun, { state: 'on', url }); onChange({ ...tun }) }
+      changed = (url) => { Object.assign(tun, { state: 'on', url }); return onChange({ ...tun }) }
       return {
         start() { calls.start++; changed(config().mode === 'named' ? config().domain : 'https://some-words.trycloudflare.com') },
         stop() { calls.stop++; tun.state = 'off'; tun.url = '' },
@@ -55,11 +56,11 @@ async function setup({ installed = false, supported = true, dir = fs.mkdtempSync
     },
   }
   const mobile = createMobile({
-    store,
+    store, log,
     binDir: path.join(dir, 'bin'),
     address: () => '192.168.1.5',
     upstream: { port: () => 1, authUrl: () => undefined },
-    deps,
+    deps: { ...deps, ...overrides },
   })
   const done = async () => {
     await mobile.stopAll()
@@ -615,4 +616,296 @@ test('apply 支持延迟挂载的两代连接，真实 HTTP 和 WS 均使用网�
     assert.equal((await api()).status, 200)
     assert.notEqual(seen.at(-1)['x-dsh-mobile-auth'], secret)
   })
+})
+
+function tempStore(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshm-sub-store-'))
+  let at = 1000000
+  const store = createStore({ dir, now: () => at })
+  t.after(() => { store.flush(); fs.rmSync(dir, { recursive: true, force: true }) })
+  return { store, dir, advance(ms = 1) { at += ms } }
+}
+
+test('交接码按设备换新、120 秒到期、五次连续失败作废，撤销设备连带作废', (t) => {
+  const { store, advance, dir } = tempStore(t)
+  const meta = { via: 'tunnel', host: 'phone.example' }
+  const { device } = store.pair(store.currentCode().value, meta)
+  const issue = () => store.createHandoff(device.id, { host: meta.host, channel: meta.via })
+  const first = issue(), second = issue()
+  assert.match(second.code, /^\d{6}$/)
+  assert.notEqual(first.code, second.code)
+  assert.equal(second.expires, 1120000)
+  assert.equal(store.redeemHandoff(first.code, meta), null)
+  const wrong = second.code === '000000' ? '000001' : '000000'
+  for (let i = 0; i < 4; i++) assert.equal(store.redeemHandoff(wrong, meta), null)
+  assert.equal(store.redeemHandoff(second.code, meta), null)
+  const expires = issue()
+  assert.equal(createStore({ dir }).redeemHandoff(expires.code, meta), null)
+  advance(120000)
+  assert.equal(store.redeemHandoff(expires.code, meta), null)
+  const last = issue()
+  store.remove(device.id)
+  assert.equal(store.redeemHandoff(last.code, meta), null)
+})
+
+test('订阅上限按创建时间淘汰，每设备 3 条、全局 40 条、同 endpoint 改绑且持久化', (t) => {
+  const { store, dir, advance } = tempStore(t)
+  const devices = Array.from({ length: 15 }, () => store.pair(store.currentCode().value).device)
+  function add(deviceId, key) {
+    advance()
+    return store.upsertSub({ deviceId, endpoint: 'https://fcm.googleapis.com/' + key })
+  }
+  for (let i = 0; i < 4; i++) add(devices[0].id, 'a' + i)
+  assert.deepEqual(store.subsForDevice(devices[0].id).map((s) => s.endpoint.slice(-2)), ['a1', 'a2', 'a3'])
+  for (let i = 1; i < 14; i++) for (let j = 0; j < 3; j++) add(devices[i].id, i + '-' + j)
+  assert.equal(store.listSubs().length, 40)
+  assert.deepEqual(store.subsForDevice(devices[0].id).map((s) => s.endpoint.slice(-2)), ['a3'])
+  const row = add(devices[14].id, 'a3')
+  assert.equal(row.id, createHash('sha256').update(row.endpoint).digest('hex').slice(0, 16))
+  assert.deepEqual(store.subsForDevice(devices[0].id), [])
+  assert.equal(store.listSubs().length, 40)
+  const file = path.join(dir, 'push-subs.json')
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  assert.deepEqual(createStore({ dir }).listSubs(), store.listSubs())
+})
+
+test('remove/removeAll/pruneHosts/pair(eviction) 先清内存订阅和交接码，写盘失败可补写', (t) => {
+  for (const action of ['remove', 'removeAll', 'pruneHosts', 'evict', 'handoff-evict']) {
+    const { store, dir, advance } = tempStore(t)
+    const meta = { via: 'tunnel', host: 'old.trycloudflare.com' }
+    const { device, cookie } = store.pair(store.currentCode().value, meta)
+    const handoff = store.createHandoff(device.id, { host: meta.host, channel: 'tunnel' })
+    const sub = store.upsertSub({ deviceId: device.id, host: meta.host, endpoint: 'https://fcm.googleapis.com/revoked' })
+    advance()
+    const next = () => store.pair(store.currentCode().value, { ...meta, host: 'other.trycloudflare.com' })
+    let other = next()
+    const keep = store.upsertSub({ deviceId: other.device.id, endpoint: 'https://fcm.googleapis.com/keep' })
+    if (action.endsWith('evict')) for (let i = 0; i < 18; i++) other = next()
+    const blocker = path.join(dir, 'push-subs.json.' + process.pid + '.tmp')
+    fs.mkdirSync(blocker)
+    let calls = 0
+    const kicked = () => {
+      calls++
+      assert.equal(store.check(cookie, meta), null)
+      assert.ok(!store.listSubs().includes(sub))
+    }
+    assert.throws(() => {
+      if (action === 'remove') store.remove(device.id, kicked)
+      else if (action === 'removeAll') store.removeAll(kicked)
+      else if (action === 'pruneHosts') store.pruneHosts((h) => h === meta.host, kicked)
+      else if (action === 'evict') store.pair(store.currentCode().value, { ...meta, onEvict: kicked })
+      else {
+        const code = store.createHandoff(other.device.id, { host: other.device.host, channel: 'tunnel' }).code
+        store.redeemHandoff(code, { ...meta, host: other.device.host, onEvict: kicked })
+      }
+    }, /EISDIR|EPERM|EACCES/)
+    assert.equal(calls, 1)
+    assert.equal(store.redeemHandoff(handoff.code, meta), null)
+    assert.equal(store.listSubs().some((s) => s.id === keep.id), action !== 'removeAll')
+    fs.rmdirSync(blocker)
+    store.flush()
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'push-subs.json'))), store.listSubs())
+    assert.deepEqual(createStore({ dir }).list(), store.list())
+  }
+})
+
+function subscription(label) {
+  const receiver = createECDH('prime256v1')
+  receiver.generateKeys()
+  return { endpoint: 'https://fcm.googleapis.com/' + label,
+    keys: { p256dh: receiver.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') } }
+}
+
+function deviceApi(port, host) {
+  return (name, { cookie, urlHost = host, body, method } = {}) => new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, method: method ?? (body ? 'POST' : 'GET'), path: '/__dshm/' + name,
+      headers: { host: urlHost, 'content-type': 'application/json', ...(cookie && { cookie }) } }, (res) => {
+      const chunks = []
+      res.on('data', (b) => chunks.push(b))
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks)), cookie: res.headers['set-cookie']?.[0].split(';')[0] }))
+    })
+    req.on('error', reject)
+    req.end(body && JSON.stringify(body))
+  })
+}
+
+test('手机 HTTP 与桌面动作：仅当前 HTTPS 可订阅、测试仅本设备、两种 10 秒限流、摘要脱敏', async (t) => {
+  let at = 100
+  const deliveries = []
+  const { store, mobile, done } = await setup({ installed: true, overrides: { now: () => at,
+    fetch: async (url) => { deliveries.push(url); return new Response(null, { status: 201 }) } } })
+  t.after(done)
+  await mobile.act({ action: 'tunnelConfig', mode: 'custom', customUrl: 'https://phone.example' })
+  assert.equal(mobile.state().webpush.reason, 'tunnel-off')
+  const state = await mobile.act({ action: 'enable', on: true })
+  const host = 'phone.example'
+  const endpoint = deviceApi(state.port, host)
+  const register = async (urlHost) => (await endpoint('pair', { urlHost, body: { code: store.currentCode().value } })).cookie
+  const cookie = await register(host), second = await register(host)
+  const local = { urlHost: 'localhost', cookie: await register('localhost') }
+  const raw = subscription('phone')
+  const other = subscription('other')
+  assert.equal((await endpoint('me', local)).json.push.available, false)
+  assert.deepEqual((await endpoint('push/subscribe', { ...local, body: { subscription: raw } })).json, { error: 'https' })
+  assert.equal((await endpoint('push/subscribe', { ...local, body: {} })).status, 403)
+  const me = (await endpoint('me', { cookie })).json
+  assert.deepEqual(me.push, { available: true, reason: '', publicKey: me.push.publicKey, subscribed: false, count: 0, tunnelMode: 'custom' })
+  assert.equal(Buffer.from(me.push.publicKey, 'base64url').length, 65)
+  assert.equal((await endpoint('push/subscribe', { cookie, body: { subscription: {} } })).status, 400)
+  const saved = await endpoint('push/subscribe', { cookie, body: { subscription: raw, lang: 'zh', standalone: true } })
+  assert.equal(saved.status, 200)
+  assert.equal((await endpoint('me', { cookie })).json.push.subscribed, true)
+  await endpoint('push/subscribe', { cookie: second, body: { subscription: other } })
+  assert.equal((await endpoint('push/test', { cookie, body: {} })).status, 200)
+  assert.deepEqual(deliveries, [raw.endpoint])
+  assert.deepEqual((await endpoint('push/test', { cookie, body: {} })).json, { error: 'rate' })
+  assert.equal((await endpoint('push/test', { cookie, body: {} })).status, 429)
+  assert.match((await endpoint('handoff', { cookie, body: {} })).json.code, /^\d{6}$/)
+  assert.equal((await endpoint('handoff', { cookie, body: {} })).status, 429)
+  at += 10000
+  assert.equal((await endpoint('push/test', { cookie, body: {} })).status, 200)
+  const full = mobile.state(), summary = mobile.state({ summary: true })
+  assert.equal(full.webpush.count, 2)
+  assert.deepEqual(summary.webpush.subs, [])
+  assert.equal(summary.webpush.count, 2)
+  assert.equal(full.devices.find((d) => d.id === me.device.id).push, 1)
+  for (const value of [raw.endpoint, raw.keys.auth, raw.keys.p256dh, other.endpoint]) assert.ok(!JSON.stringify([full, summary, saved]).includes(value))
+  const desktop = await mobile.act({ action: 'pushTest', channel: 'webpush' })
+  assert.equal(desktop.webpush.last.sent, 2)
+  assert.equal((await endpoint('push/unsubscribe', { cookie, body: { endpoint: other.endpoint } })).json.removed, 0)
+  const removed = await mobile.act({ action: 'webpushRemove', id: saved.json.id })
+  assert.equal(removed.webpush.count, 1)
+  assert.equal((await endpoint('me', { cookie })).json.push.subscribed, false)
+  for (const fields of [{ previousEndpoint: raw.endpoint }, {}, { previousEndpoint: other.endpoint }]) {
+    const renewal = await endpoint('push/subscribe', { cookie, body: { subscription: raw, renew: true, ...fields } })
+    assert.deepEqual([renewal.status, renewal.json], [410, { error: 'revoked' }])
+  }
+  assert.equal(mobile.state().webpush.count, 1)
+  assert.equal((await endpoint('push/unsubscribe', { cookie: second, body: {} })).json.removed, 1)
+  assert.equal((await mobile.act({ action: 'tunnel', on: false })).webpush.reason, 'lan')
+})
+
+test('切换外网模式只投递到当前模式的域名，局域网或关闭网关时不投递', async (t) => {
+  const sent = []
+  const { store, mobile, done } = await setup({ installed: true, overrides: { fetch: async (url) => {
+    sent.push(url)
+    return new Response(null, { status: 201 })
+  } } })
+  t.after(done)
+  const config = (mode) => mobile.act({ action: 'tunnelConfig', mode, domain: 'https://named.example',
+    token: 'example', customUrl: 'https://custom.example' })
+  const { tunnel } = await mobile.act({ action: 'enable', on: true })
+  const hosts = { quick: new URL(tunnel.base).host, named: 'named.example', custom: 'custom.example' }
+  for (const [mode, host] of Object.entries(hosts)) {
+    const { device } = store.pair(store.currentCode().value, { via: 'tunnel', host })
+    const sub = subscription(mode)
+    store.upsertSub({ deviceId: device.id, host, endpoint: sub.endpoint, ...sub.keys })
+  }
+  for (const mode of ['custom', 'named', 'quick', 'lan']) {
+    await config(mode)
+    assert.equal(await mobile.pusher.event('done', { session: mode }), mode !== 'lan')
+    assert.deepEqual(sent.splice(0), mode === 'lan' ? [] : ['https://fcm.googleapis.com/' + mode])
+  }
+  await config('custom')
+  await mobile.act({ action: 'enable', on: false })
+  assert.equal(await mobile.pusher.event('done', { session: 'off' }), false)
+  assert.deepEqual(sent, [])
+})
+
+test('面板与摘要保留订阅总数，有效设备去重，每台设备仅计算有效订阅', async (t) => {
+  const { store, mobile, done } = await setup({ installed: true })
+  t.after(done)
+  const { tunnel } = await mobile.act({ action: 'enable', on: true })
+  const host = new URL(tunnel.base).host
+  const pair = () => store.pair(store.currentCode().value, { via: 'tunnel', host }).device
+  const first = pair(), second = pair(), empty = pair()
+  for (const [dev, label, stale] of [[first, 'a', false], [first, 'b', false], [first, 'c', true], [second, 'd', true]]) {
+    const sub = subscription(label)
+    const { id } = store.upsertSub({ deviceId: dev.id, host, endpoint: sub.endpoint, ...sub.keys })
+    if (stale) store.updateSub(id, { stale })
+  }
+  for (const summary of [false, true]) {
+    const { webpush, devices } = mobile.state({ summary })
+    assert.deepEqual([webpush.count, webpush.activeCount, webpush.deviceCount], [4, 2, 1])
+    assert.equal(webpush.subs.length, summary ? 0 : 4)
+    const counts = new Map(devices.map((d) => [d.id, d.push]))
+    assert.deepEqual([counts.get(first.id), counts.get(second.id), counts.get(empty.id)], [2, 0, 0])
+  }
+})
+
+test('签名文件不可读时面板、摘要与手机接口报告 unavailable，文件恢复后可再次订阅', async (t) => {
+  const logs = []
+  const { dir, store, mobile, done } = await setup({ installed: true, log: (line) => logs.push(line) })
+  t.after(done)
+  const file = path.join(dir, 'vapid.json')
+  fs.mkdirSync(file)
+  const host = 'phone.example'
+  await mobile.act({ action: 'tunnelConfig', mode: 'custom', customUrl: 'https://' + host })
+  const { port } = await mobile.act({ action: 'enable', on: true })
+  const handler = panelHandler({ mobile, connection: () => undefined, origin: () => 'http://localhost' })
+  for (const path of [PANEL_ROUTE, PANEL_ROUTE + '?summary=1']) {
+    const { status, value } = await callPanel(handler, { path })
+    assert.deepEqual([status, value.webpush.available, value.webpush.reason], [200, false, 'unavailable'])
+  }
+  const api = deviceApi(port, host)
+  const { cookie } = await api('pair', { body: { code: store.currentCode().value } })
+  const me = await api('me', { cookie })
+  assert.deepEqual([me.status, me.json.push.available, me.json.push.reason, me.json.push.publicKey], [200, false, 'unavailable', ''])
+  const body = { subscription: subscription('key-recovery') }
+  const failed = await api('push/subscribe', { cookie, body })
+  assert.deepEqual([failed.status, failed.json], [503, { error: 'unavailable' }])
+  assert.deepEqual(store.listSubs(), [])
+  assert.equal(logs.filter((line) => line.includes('signing key unavailable')).length, 1)
+  fs.rmdirSync(file)
+  assert.equal((await api('push/subscribe', { cookie, body })).status, 200)
+  assert.equal((await api('me', { cookie })).json.push.available, true)
+  assert.equal(mobile.state().webpush.deviceCount, 1)
+})
+
+test('quick 隧道变更回调吸收并记录解析和异步通知错误', async (t) => {
+  const logs = []
+  const { store, mobile, changed, done } = await setup({ installed: true, log: (line) => logs.push(line) })
+  t.after(done)
+  const { tunnel } = await mobile.act({ action: 'enable', on: true })
+  await changed('invalid')
+  assert.ok(logs.some((line) => line.includes('处理外网地址变更失败')))
+  const host = new URL(tunnel.base).host
+  store.pair(store.currentCode().value, { via: 'tunnel', host })
+  mobile.pusher.event = async () => { throw new Error('test notification failure') }
+  await changed('https://second.trycloudflare.com')
+  assert.ok(logs.some((line) => line.includes('test notification failure')))
+  assert.deepEqual(store.list(), [])
+})
+
+test('quick 隧道换址：向旧订阅发最后通知，收到结果后撤销设备；域名再次变动不删恢复的主机', async (t) => {
+  const gate = Promise.withResolvers()
+  let fetches = 0
+  const { store, mobile, changed, done } = await setup({ installed: true, overrides: { fetch: async () => {
+    fetches++
+    assert.ok(store.subsForDevice(device.id).length)
+    assert.ok(store.list().some((d) => d.id === device.id))
+    await gate.promise
+    return new Response(null, { status: 201 })
+  } } })
+  t.after(done)
+  const initial = await mobile.act({ action: 'enable', on: true })
+  const host = new URL(initial.tunnel.base).host
+  const device = store.pair(store.currentCode().value, { via: 'tunnel', host }).device
+  const sub = subscription('last-notice')
+  store.upsertSub({ deviceId: device.id, host, endpoint: sub.endpoint, ...sub.keys, browser: 'fcm', lang: 'zh' })
+  const events = []
+  mobile.pusher.event = (kind) => events.push(kind)
+  const pending = changed('https://second.trycloudflare.com')
+  const repeated = changed('https://second.trycloudflare.com')
+  assert.equal(fetches, 1)
+  await changed(initial.tunnel.base)
+  gate.resolve()
+  await Promise.all([pending, repeated])
+  assert.equal(store.list().length, 1)
+  assert.deepEqual(events, [])
+  await changed('https://third.trycloudflare.com')
+  assert.equal(fetches, 2)
+  assert.deepEqual(events, ['tunnelChanged'])
+  assert.deepEqual(store.listSubs(), [])
+  assert.deepEqual(store.list(), [])
 })

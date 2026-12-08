@@ -2,6 +2,18 @@
 
 本文件汇总 `dsh-mobile` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-mobile/releases)。
 
+## [v0.6.0](https://github.com/OrderG-X/dsh-mobile/releases/tag/v0.6.0) — 零依赖原生浏览器推送、iOS 主屏交接码与旗舰双端界面改版（2026-12-08）
+
+- **零依赖原生浏览器 Web Push**：基于 Node 24+ 原生 `node:crypto` 实现 VAPID ES256（RFC 8292）与 `aes128gcm` 内容加密（RFC 8291），iPhone 主屏 PWA / Android Chrome / 桌面浏览器无需 Bark 或飞书即可直收任务完成、出错、等批准、等回答的系统通知；独立 `/__dshm/` 作用域 Service Worker（不监听 `fetch`、不建缓存，与 DSH 官方隔离），新增同作用域 `/__dshm/go?s=` 跳转路由保障 iOS 主屏冷启动点通知直达对应会话；仅放行 Apple / FCM / Mozilla / WNS 四家官方推送域名防 SSRF，与现有 8 家 Webhook 推送共用开关与独立额度并存。
+- **iOS 主屏 6 位一次性交接码**：解决 iPhone 添加到主屏幕后 Cookie 不继承 Safari 导致的配对卡死——Safari 标签页可生成 2 分钟有效的 6 位数字交接码，主屏独立窗口粘贴即可配对（错 5 次自动作废，严格限定同通道同域名）。
+- **旗舰级设置页、配对页与手机端体验**：
+  - 桌面设置页重构为四张卡片（状态总览 + 200px 倒计时环二维码、双通道通知中心、带推送徽标的已配对设备卡、默认折叠的连接与防休眠），同步升级 320px 会话顶栏弹窗，修复旧版 `--dsw-alias-border-l` 边框缺失并满足浅色 4.5:1 无障碍对比度与单选键盘导航。
+  - 手机配对页全新视觉与状态机（5xx 保留配对码一键重试、按环境折叠排查、配对成功引导开通知）；手机端新增两张管理卡（本机推送开关 / 测试 / iOS 三步加主屏引导）与顶部安全区 Shadow DOM 断线重连小胶囊，严守不碰 DSH 原生抽屉与输入框的边界。
+
+v0.6.0 introduces zero-dependency native browser Web Push (pure Node `node:crypto` VAPID ES256 + RFC 8291 `aes128gcm`, isolated `/__dshm/` Service Worker with zero `fetch` interception or caching, `/__dshm/go` session deep-linking for iOS PWA cold starts, strict 4-provider SSRF allowlist, coexisting with all 8 webhook providers), a 6-digit one-time iOS Home Screen handoff code, and a flagship UI redesign across the desktop 4-card settings page, 320px header popover, phone pairing page, mobile status pill, and dual-card phone panel.
+
+安装 / 更新：DSH 0.2.2 起在「插件」页点开它，点「更新到 …」；更老的 DSH 先卸载，再按包名添加一次（新版发布大约一天后才装得到）。包名 `@orderg-x/dsh-mobile`。
+
 ## [v0.5.0](https://github.com/OrderG-X/dsh-mobile/releases/tag/v0.5.0) — 兼容 DSH 0.2.3、跑任务防休眠、固定域名通道、点通知直达会话（2026-12-04）
 
 - **兼容 DSH 0.2.3+ 与 0.2.2**：同时支持新版 `connection.authentication` / owner Peer 认证、Cordis 4.2 卸载清理，以及旧版启动口令换 Cookie。

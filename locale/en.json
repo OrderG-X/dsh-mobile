@@ -2,6 +2,6 @@
   "meta": {
     "title": "Mobile",
     "detail": "README.en.md",
-    "description": "Scan a QR code and use DSH from your phone's browser: watch the tasks running on your computer live, reply and approve. One QR code works on Wi-Fi at home and on mobile data outside; a Cloudflare fixed domain or your own HTTPS URL works too. One-time QR pairing, and you can rename or remove any phone at any time."
+    "description": "Scan a QR code and use DSH from your phone's browser: watch tasks live, reply and approve, with zero-dependency native Web Push notifications (no extra app needed), 8 webhook push services, 6-digit iOS Home Screen handoff, keep-awake, and optional fixed-domain access. One-time QR pairing with per-device rename and revoke."
   }
 }

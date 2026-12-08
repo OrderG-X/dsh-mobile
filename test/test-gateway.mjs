@@ -938,3 +938,122 @@ test('手机登出在 HTTPS 下清 Secure Cookie，写盘失败仍返回 200 并
   assert.match(String(out.headers['set-cookie'] || ''), /Max-Age=0.*Secure/)
   assert.equal(store.check(cookie.split('=')[1], { via: 'tunnel' }), null)
 })
+
+test('公开 SW 限于插件作用域，设备 API 校验 Cookie、来源、方法、媒体类型与 4096 字节上限', async (t) => {
+  const received = []
+  const route = '/__dshm/push/subscribe'
+  const { port, pair } = await setup(t, {
+    swVersion: 'v-test-7',
+    meExtra: (dev, { host, via }) => ({ push: { id: dev.id, host, via } }),
+    deviceRoutes: { [route]: (args) => { received.push(args); return { status: 201, json: { ok: true } } } },
+  })
+  const sw = await request(port, { path: '/__dshm/sw.js' })
+  assert.equal(sw.status, 200)
+  assert.match(sw.text, /v-test-7/)
+  assert.equal(sw.headers['content-type'], 'text/javascript; charset=utf-8')
+  assert.equal(sw.headers['cache-control'], 'no-cache')
+  assert.equal(sw.headers['x-content-type-options'], 'nosniff')
+  assert.equal(sw.headers['service-worker-allowed'], undefined)
+  const cookie = await pair({ tunnel: true })
+  const headers = { ...TUNNEL, cookie, origin: 'https://' + TUNNEL.host, 'content-type': 'application/json; charset=utf-8' }
+  const post = (override, body = '{}', method = 'POST') => request(port, { path: route, method, headers: { ...headers, ...override }, body })
+  assert.equal((await post({ cookie: '' })).status, 401)
+  assert.equal((await post({ origin: 'https://other.example' })).status, 403)
+  assert.equal((await post({ origin: 'http://' + TUNNEL.host })).status, 403)
+  assert.equal((await post({ 'sec-fetch-site': 'cross-site' })).status, 403)
+  assert.equal((await post({}, null, 'GET')).status, 405)
+  assert.equal((await post({ 'content-type': 'application/json-patch+json' })).status, 415)
+  for (const invalid of ['{', 'null', '[]', JSON.stringify({ v: 'x'.repeat(4096) })]) assert.equal((await post({}, invalid)).status, 400)
+  assert.equal(received.length, 0)
+  assert.equal((await post({}, '{"v":12}')).status, 201)
+  const [r] = received
+  assert.deepEqual([r.dev.id, r.via, r.host, r.ip, r.body], [cookie.split(/[=.]/)[1], 'tunnel', TUNNEL.host, TUNNEL['cf-connecting-ip'], { v: 12 }])
+  const me = JSON.parse((await request(port, { path: '/__dshm/me', headers })).text)
+  assert.deepEqual(me.push, { id: r.dev.id, host: r.host, via: r.via })
+  assert.equal(me.live, false)
+})
+
+test('配对和设备接口遇到超限正文会立即返回并关闭连接，无需客户端发完正文', async (t) => {
+  const route = '/__dshm/push/subscribe'
+  const { port, pair } = await setup(t, { deviceRoutes: { [route]: () => assert.fail('超限请求进入了处理器') } })
+  const cookie = await pair()
+  for (const path of ['/__dshm/pair', route]) {
+    const declared = path === '/__dshm/pair'
+    const headers = { cookie, connection: 'keep-alive', 'content-type': 'application/json',
+      ...(declared ? { 'content-length': '4097' } : { 'transfer-encoding': 'chunked' }) }
+    const req = http.request({ host: '127.0.0.1', port, method: 'POST', path, headers })
+    req.setTimeout(3000, () => req.destroy(new Error('等待超限响应超时')))
+    const response = once(req, 'response')
+    const [socket] = await once(req, 'socket')
+    const closed = once(socket, 'close')
+    req.flushHeaders()
+    if (!declared) req.write(Buffer.alloc(4097, 32))
+    const [res] = await response
+    const chunks = []
+    for await (const chunk of res) chunks.push(chunk)
+    assert.equal(res.statusCode, 400)
+    assert.equal(res.headers.connection, 'close')
+    assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { error: 'body' })
+    await closed
+  }
+})
+
+test('已配对的通知跳转页先保存合法会话再跳转，参数缺失或无效时返回首页', async (t) => {
+  const { runInNewContext } = await import('node:vm')
+  const { port, pair } = await setup(t)
+  const route = '/__dshm/go'
+  assert.equal((await request(port, { path: route + '?s=abc' })).status, 401)
+  const headers = { cookie: await pair() }
+  assert.equal((await request(port, { path: route, method: 'POST', headers })).status, 405)
+  for (const session of ['a._:@%/-Z9', 'x'.repeat(160)]) {
+    const res = await request(port, { path: route + '?s=' + encodeURIComponent(session), headers })
+    assert.equal(res.status, 200)
+    assert.match(res.headers['content-type'], /^text\/html/)
+    assert.equal(res.headers['cache-control'], 'no-store')
+    assert.equal(res.headers['referrer-policy'], 'no-referrer')
+    assert.equal(res.headers['x-frame-options'], 'DENY')
+    const script = /<script>([\s\S]+)<\/script>/.exec(res.text)[1]
+    const calls = []
+    const location = { replace: (url) => calls.push(url) }
+    runInNewContext(script, { sessionStorage: { setItem: (...args) => calls.push(args) }, location })
+    const url = '/#dshm-session=' + encodeURIComponent(session)
+    assert.deepEqual(calls, [['dshm.targetSession', session], url])
+    runInNewContext(script, { location })
+    assert.equal(calls[2], url)
+  }
+  for (const value of [null, '', 'x'.repeat(161), 'a b', 'a<b', 'a\nb', '新']) {
+    const res = await request(port, { path: route + (value === null ? '' : '?s=' + encodeURIComponent(value)), headers })
+    assert.equal(res.status, 302)
+    assert.equal(res.headers.location, '/')
+    assert.equal(res.text, '')
+  }
+})
+
+test('交接码换独立设备 Cookie；拒绝不同 host/通道，登出清订阅且不影响原设备', async (t) => {
+  let enabled = true
+  const { port, pair, store } = await setup(t, { allowTunnel: () => enabled })
+  const original = await pair({ tunnel: true })
+  const owner = store.list()[0]
+  const { code } = store.createHandoff(owner.id, { channel: 'tunnel', host: TUNNEL.host })
+  const endpoint = '/__dshm/pair'
+  const post = (headers) => request(port, { path: endpoint, method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ handoff: code }) })
+  assert.match(code, /^\d{6}$/)
+  assert.equal((await post({ ...TUNNEL, host: 'b.trycloudflare.com' })).status, 403)
+  assert.equal((await post({ host: TUNNEL.host })).status, 403)
+  enabled = false
+  assert.equal((await post(TUNNEL)).status, 403)
+  enabled = true
+  const response = await post(TUNNEL)
+  assert.equal(response.status, 200)
+  const next = response.headers['set-cookie'][0].split(';')[0]
+  assert.notEqual(next, original)
+  assert.match(response.headers['set-cookie'][0], /HttpOnly; SameSite=Strict; Secure/)
+  assert.equal((await post(TUNNEL)).status, 403)
+  const newId = JSON.parse(response.text).device.id
+  store.upsertSub({ deviceId: newId, endpoint: 'https://fcm.googleapis.com/logout' })
+  const result = await request(port, { path: '/__dshm/logout', method: 'POST', headers: { ...TUNNEL, cookie: next } })
+  assert.equal(result.status, 200)
+  assert.deepEqual(store.listSubs(), [])
+  assert.deepEqual(createStore({ dir: store.dir }).listSubs(), [])
+  assert.equal((await request(port, { path: '/__dshm/me', headers: { ...TUNNEL, cookie: original } })).status, 200)
+})
