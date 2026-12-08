@@ -324,3 +324,71 @@ test('会话直达正确编码，隧道变更通知中英文不含网址或配�
   assert.deepEqual(message('tunnelChanged', {}, false), { title: 'DSH: remote address changed', body: 'The remote address changed. Scan the new QR code on your computer.', url: '' })
   assert.ok(!JSON.stringify(sent).includes(store.currentCode().value))
 })
+
+test('双通道共用开关与在途去重，任务和待答事件各有每小时 40 次额度，任一通道成功只占一次', async () => {
+  let eligible = false, hooks = 0, native = 0, hookOk = false, nativeOk = false
+  const cfg = { url: '', approval: false, done: true }
+  const wait = Promise.withResolvers()
+  const { pusher, advance } = harness(cfg, {
+    sinks: { webpush: { hasTargets: () => eligible, async deliver() { native++; await wait.promise; return nativeOk } } },
+    fetchImpl: async () => { hooks++; await wait.promise; return new Response(null, { status: hookOk ? 201 : 503 }) },
+  })
+  for (let i = 0; i < 41; i++) assert.equal(await pusher.event('done'), false)
+  cfg.url = 'https://ntfy.sh/test'
+  eligible = true
+  assert.equal(await pusher.event('approval'), undefined)
+  assert.equal(native, 0)
+  const pending = pusher.event('done')
+  assert.equal(await pusher.event('done'), false)
+  assert.deepEqual([hooks, native], [1, 1])
+  wait.resolve()
+  assert.equal(await pending, false)
+  nativeOk = true
+  assert.ok(await pusher.event('done'))
+  assert.equal(pusher.last.ok, false)
+  assert.equal(pusher.lastByChannel.webpush.ok, true)
+  assert.equal(await pusher.event('done'), false)
+  cfg.approval = true
+  hookOk = true
+  for (let i = 0; i < 39; i++) assert.ok(await pusher.event('done', { session: 's' + i }))
+  assert.equal(await pusher.event('error', { session: 'extra' }), false)
+  for (let i = 0; i < 40; i++) assert.ok(await pusher.event(i % 2 ? 'approval' : 'question', { session: 's' + i }))
+  assert.equal(await pusher.event('question'), false)
+  assert.deepEqual([hooks, native], [81, 81])
+  advance(3600000)
+  assert.ok(await pusher.event('question'))
+})
+
+test('tunnelChanged 只发 Webhook，当前域名的手机不会收到换址通知', async () => {
+  const cfg = { url: '' }
+  let native = 0
+  const { pusher, sent } = harness(cfg, { sinks: { webpush: { deliver() { native++; return true } } } })
+  assert.equal(await pusher.event('tunnelChanged'), false)
+  cfg.url = 'https://ntfy.sh/test'
+  assert.ok(await pusher.event('tunnelChanged'))
+  assert.equal(sent.length, 1)
+  assert.equal(native, 0)
+  assert.equal(pusher.lastByChannel.webpush, null)
+})
+
+test('pushTest 可单选或并行测试两通道，默认兼容 Webhook，原生测试不会覆写 webhook.last', async () => {
+  const cfg = { url: '' }
+  let native = 0, browserOk = true
+  const { pusher, sent } = harness(cfg, { sinks: { webpush: { test: () => { native++; return browserOk } } } })
+  assert.ok(await pusher.test())
+  assert.equal(native, 1)
+  assert.equal(pusher.last, null)
+  cfg.url = 'https://ntfy.sh/test'
+  assert.ok(await pusher.test())
+  assert.deepEqual([native, sent.length], [1, 1])
+  assert.ok(await pusher.test({ channel: 'webhook' }))
+  const webhookLast = pusher.last
+  assert.ok(await pusher.test({ channel: 'webpush' }))
+  assert.equal(pusher.last, webhookLast)
+  browserOk = false
+  assert.ok(await pusher.test({ channel: 'all' }))
+  assert.deepEqual([native, sent.length], [3, 3])
+  assert.equal(pusher.lastByChannel.webpush.ok, false)
+  await assert.rejects(pusher.test({ channel: 'webpush' }))
+  await assert.rejects(pusher.test({ channel: 'invalid' }))
+})

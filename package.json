@@ -1,8 +1,8 @@
 {
   "name": "@orderg-x/dsh-mobile",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "type": "module",
-  "description": "Scan a QR code and use DSH from your phone's browser: watch the tasks running on your computer, reply and approve, live. One QR code works anywhere: a free Cloudflare tunnel is set up automatically. One-time QR pairing, per-device access you can revoke.",
+  "description": "Scan a QR code and use DSH from your phone's browser: watch tasks live, reply and approve, and get zero-dependency native Web Push notifications right on your phone without third-party apps. One-time QR pairing, optional fixed domain, iOS Home Screen handoff code, and per-device access you can revoke.",
   "license": "MIT",
   "author": "OrderG-X",
   "homepage": "https://github.com/OrderG-X/dsh-mobile",
