@@ -186,6 +186,18 @@ try {
   env.DEEPSEEK_BASE_URL = `http://127.0.0.1:${llm.address().port}`
   const HOOK = `http://127.0.0.1:${hook.address().port}/hook`
 
+  // Linux 首次启动 DSH 用 xdg-user-dir DOCUMENTS 定位默认工作区。
+  // 全新临时 HOME 没有桌面登录过程；只在测试目录声明 Documents，不使用宿主目录。
+  if (process.platform === 'linux') {
+    env.XDG_CONFIG_HOME = path.join(HOME, '.config')
+    const documents = path.join(HOME, 'Documents')
+    fs.mkdirSync(documents, { recursive: true })
+    fs.mkdirSync(env.XDG_CONFIG_HOME, { recursive: true })
+    fs.writeFileSync(path.join(env.XDG_CONFIG_HOME, 'user-dirs.dirs'), 'XDG_DOCUMENTS_DIR="$HOME/Documents"\n')
+    const dir = run('xdg-user-dir', ['DOCUMENTS'])
+    if (!check('临时 Documents 目录已解析', dir.code === 0 && dir.out === documents)) throw new Error('测试环境缺少 XDG Documents')
+  }
+
   // ① 打包、装进全新的 DSH
   fs.mkdirSync(path.join(tmp, 'cli'), { recursive: true })
   const pack = run('npm', ['pack', '--pack-destination', tmp], { cwd: ROOT })
