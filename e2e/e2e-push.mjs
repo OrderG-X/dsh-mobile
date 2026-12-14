@@ -5,7 +5,9 @@
  *   ③ 在界面里发一个要跑 30 秒以上的任务（假模型故意慢慢回）→ 收到「任务完成」，带会话标题
  *   ④ 再发一个让模型用 bash 的任务 → 要批准时收到「等你批准」；批准卡片照常出现（推送不替用户做决定）
  *
- *   node e2e/e2e-push.mjs [--dsh latest|next|<版本>]
+ *   node e2e/e2e-push.mjs [--dsh latest|next|<版本>] [--paired]
+ *   --paired: 隔离测试机上的局域网模式，不启公网隧道。用独立 Chrome 上下文配对，
+ *   重启 DSH 后通过手机网关收发，再验本地 Webhook。非实体手机或系统推送。
  * 假模型说 Anthropic Messages 协议（DSH 的 DeepSeek 接口就是这个），通过 DEEPSEEK_BASE_URL 指过去。
  * HOME、DSH_HOME 都是临时的。要本机装着 Chrome（CHROME_BIN 可指定）。
  */
@@ -20,6 +22,7 @@ import { fileURLToPath } from 'node:url'
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const argv = process.argv.slice(2)
 const DSH_SPEC = argv.includes('--dsh') ? argv[argv.indexOf('--dsh') + 1] : 'latest'
+const paired = argv.includes('--paired')
 const REGISTRY = 'https://registry.npmjs.org/'
 const WIN = process.platform === 'win32'
 const OS = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[process.platform] || process.platform
@@ -193,12 +196,15 @@ try {
   if (!check(`装 DSH ${DSH_SPEC}`, inst.code === 0, inst.out.slice(-800))) throw new Error('DSH 没装上')
   const cliDir = path.join(tmp, 'cli', 'node_modules', '@deepseek-ai', 'dsh')
   dshVersion = JSON.parse(fs.readFileSync(path.join(cliDir, 'package.json'), 'utf8')).version
+  console.log(`DSH ${dshVersion} (${DSH_SPEC}) · ${paired ? 'paired' : 'desktop'} · ${OS}`)
+  if (/^\d+\./.test(DSH_SPEC) && dshVersion !== DSH_SPEC) throw new Error('DSH 版本不符')
   const add = run(process.execPath, [path.join(cliDir, 'lib', 'bin.js'), 'plugin', '--profile', 'web', 'add', path.join(tmp, tgz)], { cwd: tmp })
   if (!check('DSH 装上插件', add.code === 0, add.out.slice(-800))) throw new Error('插件没装上')
   console.log(`  （预览版说明：${seedWelcome(cliDir)}）`)
   const work = path.join(tmp, 'work')
   fs.mkdirSync(work, { recursive: true })
-  const url = await new Promise((resolve) => {
+  const startWeb = () => new Promise((resolve) => {
+    webLog = ''
     web = spawn(process.execPath, [path.join(cliDir, 'lib', 'bin.js'), 'web', '--no-open', '--port', '0', '--host', '127.0.0.1'], { env, cwd: work, stdio: ['ignore', 'pipe', 'pipe'] })
     const on = (d) => { webLog = (webLog + d).slice(-50000); const m = /dsh web: (http:\/\/\S+)/.exec(webLog); if (m) resolve(m[1]) }
     web.stdout.on('data', on)
@@ -206,15 +212,15 @@ try {
     web.on('exit', () => resolve(null))
     setTimeout(() => resolve(null), 180_000)
   })
+  const url = await startWeb()
   if (!check('DSH 网页版起来了', url, webLog.slice(-1500))) throw new Error('网页版没起来')
-  const origin = new URL(url).origin
 
   // ② 浏览器打开官方界面（带登录令牌），设置页接口也从页面里调（用页面的登录）
   const bin = chromeBin()
   if (!check('找到 Chrome', bin)) throw new Error('没有 Chrome')
   chrome = launchChrome(bin)
   const { targetId } = await chrome.cdp('Target.createTarget', { url })
-  const { sessionId } = await chrome.cdp('Target.attachToTarget', { targetId, flatten: true })
+  let { sessionId } = await chrome.cdp('Target.attachToTarget', { targetId, flatten: true })
   const page = async (expression) => {
     const r = await chrome.cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId)
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
@@ -258,6 +264,38 @@ try {
   st = await panel({ action: 'pushTest' })
   check('发一条试试：Webhook 收到', !st.actionError && pushes.length === 1 && /^DSH/.test(pushes[0].title), st.actionError || JSON.stringify(pushes))
 
+  if (paired) {
+    // 先明确关闭外网；不把桌面授权 Cookie 或 URL 交给手机端。
+    const local = await panel({ action: 'tunnelConfig', mode: 'lan' })
+    if (!check('仅局域网，隧道关闭', local.tunnel?.mode === 'lan' && !local.tunnel.on)) throw new Error('局域网配置失败')
+    const state = await panel({ action: 'enable', on: true })
+    if (!check('手机网关启动，未启用隧道', state.running && state.port && state.tunnel.state === 'off' && state.lan.url)) throw new Error('网关未就绪')
+    const base = `http://127.0.0.1:${state.port}`
+    const code = new URLSearchParams(new URL(state.lan.url).hash.slice(1)).get('pair')
+    const { browserContextId } = await chrome.cdp('Target.createBrowserContext')
+    const phone = await chrome.cdp('Target.createTarget', { url: base, browserContextId })
+    const attached = await chrome.cdp('Target.attachToTarget', { targetId: phone.targetId, flatten: true })
+    sessionId = attached.sessionId
+    await chrome.cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, mobile: true, deviceScaleFactor: 2 }, sessionId)
+    if (!check('未配对设备无法访问', await until(`location.origin === '${base}' && fetch('/__dshm/me').then(r => r.status === 401)`, 15000))) throw new Error('手机端未隔离')
+    const pair = (value) => page(`fetch('/__dshm/pair', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({code:${JSON.stringify(value)}})}).then(async r=>({status:r.status,id:(await r.json()).device?.id}))`)
+    check('错误配对码被拒', (await pair('wrong-code')).status === 403)
+    const good = await pair(code)
+    if (!check('一次性配对成功', good.status === 200 && good.id)) throw new Error('配对失败')
+    check('旧配对码不能复用', (await pair(code)).status === 403)
+    check('手机端不能访问管理接口', await page("fetch('/dsh-mobile/panel').then(r => r.status === 403)"))
+    await chrome.cdp('Target.closeTarget', { targetId })
+    const stopped = new Promise(resolve => web.once('exit', () => resolve(true)))
+    web.kill('SIGTERM')
+    if (!await Promise.race([stopped, sleep(20000).then(() => false)])) throw new Error('DSH 未退出')
+    if (!check('DSH 重启成功', await startWeb())) throw new Error('重启失败')
+    // 原网页、原网关地址和浏览器 Cookie；不重新配对、也不访问新桌面令牌。
+    if (!check('重启后原设备免重扫', await until(`fetch('/__dshm/me',{cache:'no-store'}).then(r=>r.json()).then(v=>v.device?.id === ${JSON.stringify(good.id)})`))) throw new Error('设备未恢复')
+    await chrome.cdp('Page.navigate', { url: base }, sessionId)
+    if (!check('手机网关加载 DSH 输入框', await until(`!!document.querySelector('script[src*="/__dshm/boot.js"]') && !!document.querySelector('${composer}')`, 120000), await shown())) throw new Error('手机端未加载')
+    await dismiss(5000)
+  }
+
   const say = async (text) => {
     await dismiss(1000)
     await page(`(() => { const el = document.querySelector('${composer}'); el.focus(); return true })()`)
@@ -275,6 +313,10 @@ try {
   while (Date.now() < end && !pushes.slice(before).some((p) => /完成|done/i.test(p.title))) await sleep(1000)
   const done = pushes.slice(before).find((p) => /完成|done/i.test(p.title))
   check('跑了 30 秒以上：收到「任务完成」', done, `收到 ${JSON.stringify(pushes.slice(before))}；模型请求 ${JSON.stringify(llmLog.slice(-4))}`)
+  if (paired) {
+    check('本地假模型收到手机消息', llmLog.some(x => x.agent && x.last.includes('PUSH-SLOW')))
+    check('手机页面收到模型回复', await until("document.body.innerText.includes('慢慢做完了')", 15000))
+  }
   if (done) {
     check('通知里有用时', /\d+ 秒|\d+ 分|\d+s/.test(done.body), done.body)
     console.log(`  （通知：${done.title} / ${done.body}）`)
@@ -309,7 +351,7 @@ try {
   hook.close()
   await sleep(1500)
   try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }) } catch {}
-  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## 手机推送真机测试 · ${OS} · DSH ${dshVersion}\n\n${results.map((x) => `- ${x.ok ? '✅' : '❌'} ${x.name}${x.ok ? '' : `：${x.extra.split('\n')[0]}`}`).join('\n')}\n\n`)
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## ${paired ? "模拟手机配对与收发" : "桌面"} + 本地 Webhook · ${OS} · DSH ${dshVersion}\n\n${results.map((x) => `- ${x.ok ? '✅' : '❌'} ${x.name}${x.ok ? '' : `：${x.extra.split('\n')[0]}`}`).join('\n')}\n\n`)
   console.log(failed().length ? `\n❌ ${failed().length} 项没过` : '\n✅ 全部通过')
   process.exit(failed().length ? 1 : 0)
 }

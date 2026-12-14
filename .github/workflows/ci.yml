@@ -127,7 +127,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
-    name: E2E · ${{ matrix.os == 'windows-latest' && 'Windows' || matrix.os == 'ubuntu-latest' && 'Linux' || 'macOS' }}
+        dsh: [latest, next]
+        exclude:
+          - os: ubuntu-latest
+            dsh: next
+    name: E2E · ${{ matrix.dsh }} · ${{ matrix.os == 'windows-latest' && 'Windows' || matrix.os == 'ubuntu-latest' && 'Linux' || 'macOS' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -137,15 +141,32 @@ jobs:
         shell: bash
         run: grep -vE '^\s*(#|$)' .github/plugin.env >> "$GITHUB_ENV"
       # 端到端里也要现装 DSH（9 万多个文件）：Windows 的 C 盘很慢（现装 10 分钟，D 盘 1 分半），临时目录挪到 D 盘的 RUNNER_TEMP
-      - name: Turn off Defender real-time scan, temp dir on drive D
+      - name: Use temporary directory on drive D
         if: runner.os == 'Windows'
         shell: pwsh
         continue-on-error: true
         run: |
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          Set-MpPreference -DisableRealtimeMonitoring $true
-      - name: End-to-end on a real machine
+      - name: Resolve exact Mobile host
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(npm view "@deepseek-ai/dsh@${{ matrix.dsh }}" version --registry=https://registry.npmjs.org/)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          echo "DSH ${{ matrix.dsh }} = $version"
+          echo "DSH_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Paired mobile browser, restart, messaging and local Webhook
+        shell: bash
+        continue-on-error: ${{ !contains(env.PLATFORMS, runner.os) }}
+        run: node e2e/e2e-push.mjs --paired --dsh "$DSH_VERSION"
+      - name: Public tunnel regression (scheduled only)
+        if: github.event_name == 'schedule' && matrix.dsh == 'latest'
+        shell: bash
+        continue-on-error: ${{ !contains(env.PLATFORMS, runner.os) }}
+        run: node e2e/e2e-dsh.mjs --dsh "$DSH_VERSION"
+      - name: Desktop messaging and Webhook regression
+        if: matrix.dsh == 'latest'
         shell: bash
         continue-on-error: ${{ !contains(env.PLATFORMS, runner.os) }}
         run: bash -ec "$E2E_CMD"
