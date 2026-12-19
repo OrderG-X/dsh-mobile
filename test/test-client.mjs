@@ -1150,7 +1150,7 @@ const cls = (name) => (n) => typeof n.props.className === 'string' && n.props.cl
 function setGlobal(k, v) { Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true }) }
 
 /** 装好全局（window / document / fetch …），跑 client.js，挂到假的 ctx 上 */
-function loadClient({ phone = false, fetchImpl, push = null, ua = UA.android } = {}) {
+function loadClient({ phone = false, fetchImpl, push = null, ua = UA.android, baseURI, noDocument = false } = {}) {
   const { R, mount } = createReact()
   const winL = {}
   const replaced = []
@@ -1162,16 +1162,22 @@ function loadClient({ phone = false, fetchImpl, push = null, ua = UA.android } =
     innerHeight: 800,
     __dshmPush: push,
   })
-  setGlobal('document', {
-    documentElement: { hasAttribute: (k) => phone && k === 'data-dsh-mobile' },
-    querySelector: () => ({}),
-    createElement: () => ({ dataset: {}, style: {} }),
-    head: { appendChild() {} },
-    body: {},
-    addEventListener() {},
-    removeEventListener() {},
-    visibilityState: 'visible',
-  })
+  if (noDocument) {
+    delete globalThis.document
+  } else {
+    const doc = {
+      documentElement: { hasAttribute: (k) => phone && k === 'data-dsh-mobile' },
+      querySelector: () => ({}),
+      createElement: () => ({ dataset: {}, style: {} }),
+      head: { appendChild() {} },
+      body: {},
+      addEventListener() {},
+      removeEventListener() {},
+      visibilityState: 'visible',
+    }
+    if (baseURI !== undefined) doc.baseURI = baseURI
+    setGlobal('document', doc)
+  }
   setGlobal('navigator', { userAgent: ua, language: 'zh-CN', clipboard: { writeText: () => Promise.resolve() } })
   setGlobal('location', { replace: (u) => replaced.push(u), reload: () => replaced.push('reload') })
   setGlobal('sessionStorage', { getItem: () => null, setItem() {}, removeItem() {} })
@@ -2074,5 +2080,154 @@ test('复核边界：SW 精确脚本匹配、无 MessageChannel/navigate=null �
       currentTarget: { parentNode: { querySelector: () => ({ focus() { focused = true } }) } },
     })
     assert.equal(focused, false, '保存中按方向键不移动焦点')
+  }
+})
+
+// ── 子路径反代基址与普通反代 /__dshm/me 回归 ──────────────────────────────
+
+const CLIENT_GLOBALS = ['window', 'document', 'navigator', 'location', 'sessionStorage', 'fetch']
+function withRestoredGlobals(t) {
+  const saved = CLIENT_GLOBALS.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)])
+  t.after(() => {
+    for (const [k, desc] of saved) {
+      if (desc) Object.defineProperty(globalThis, k, desc)
+      else delete globalThis[k]
+    }
+  })
+}
+
+async function capturePanelRequests(t, opts, { triggerPost = false, checkHeader = false } = {}) {
+  const urls = []
+  const c = loadClient({
+    ...opts,
+    fetchImpl: (url, init = {}) => {
+      urls.push({ url, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null })
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(desktopState()) })
+    },
+  })
+  const fullApp = c.mount(c.h(c.slot('plugins.bundle.config').C, { view: 'full' }))
+  try {
+    await fullApp.flush()
+    if (triggerPost) {
+      button(fullApp.tree, /^换一个$/).props.onClick()
+      await fullApp.flush()
+    }
+  } finally {
+    fullApp.unmount()
+  }
+
+  const sumApp = c.mount(c.h(c.slot('plugins.row.config').C, { view: 'summary' }))
+  try {
+    await sumApp.flush()
+  } finally {
+    sumApp.unmount()
+  }
+
+  const headStart = urls.length
+  if (checkHeader) {
+    const head = c.slot('conversation.session.header.utilities')
+    const headApp = c.mount(c.h(head.C, { t: (k) => c.mod.__test.zh[k] ?? k }))
+    try {
+      await headApp.flush()
+      find(headApp.tree, cls('dmb-hbtn')).props.onClick()
+      await headApp.flush()
+    } finally {
+      headApp.unmount()
+    }
+  }
+  return { c, urls, headStart }
+}
+
+test('client：子路径反代下全量 GET、POST、?summary=1 与顶栏按钮均带前缀路径（非完整 URL）', async (t) => {
+  withRestoredGlobals(t)
+  const { urls, headStart } = await capturePanelRequests(
+    t,
+    { baseURI: 'http://nas.test:5666/app/Harness/dsh/' },
+    { triggerPost: true, checkHeader: true },
+  )
+  const gets = urls.filter((r) => r.method === 'GET').map((r) => r.url)
+  assert.ok(gets.includes('/app/Harness/dsh/dsh-mobile/panel'), `全量 GET 应走子路径，实际：${JSON.stringify(gets)}`)
+  assert.ok(gets.includes('/app/Harness/dsh/dsh-mobile/panel?summary=1'), `summary GET 应走子路径，实际：${JSON.stringify(gets)}`)
+  for (const u of gets) {
+    assert.ok(u.startsWith('/app/Harness/dsh/dsh-mobile/panel'))
+    assert.doesNotMatch(u, /^https?:\/\//)
+  }
+
+  const post = urls.find((r) => r.method === 'POST')
+  assert.ok(post, '点击换一个应发出 POST')
+  assert.equal(post.url, '/app/Harness/dsh/dsh-mobile/panel')
+  assert.equal(post.body.action, 'newCode')
+
+  // 顶栏按钮：收起态发 ?summary=1，点开后发全量
+  const headUrls = urls.slice(headStart).map((r) => r.url)
+  assert.equal(headUrls[0], '/app/Harness/dsh/dsh-mobile/panel?summary=1')
+  assert.ok(headUrls.includes('/app/Harness/dsh/dsh-mobile/panel'))
+})
+
+test('client：根路径、index.html、双斜杠开头、about:blank、无 document、dsh-app://app/ 路径推导', async (t) => {
+  withRestoredGlobals(t)
+  const cases = [
+    ['根路径', { baseURI: 'http://nas.test:5666/' }, '/dsh-mobile/panel'],
+    ['index.html 结尾', { baseURI: 'http://nas.test:5666/app/Harness/dsh/index.html' }, '/app/Harness/dsh/dsh-mobile/panel'],
+    ['双斜杠开头折叠单斜杠', { baseURI: 'http://nas.test:5666//evil.example/dsh/' }, '/evil.example/dsh/dsh-mobile/panel'],
+    ['多斜杠根路径折叠', { baseURI: 'http://nas.test:5666///' }, '/dsh-mobile/panel'],
+    ['about:blank', { baseURI: 'about:blank' }, '/dsh-mobile/panel'],
+    ['无 document', { noDocument: true }, '/dsh-mobile/panel'],
+    ['桌面版 dsh-app://app/', { baseURI: 'dsh-app://app/' }, '/dsh-mobile/panel'],
+  ]
+  for (const [label, opts, want] of cases) {
+    const { urls } = await capturePanelRequests(t, opts)
+    const gets = urls.map((r) => r.url)
+    assert.ok(gets.includes(want), `${label}: 期望包含 ${want}，实际 ${JSON.stringify(gets)}`)
+    assert.ok(gets.includes(`${want}?summary=1`), `${label}: 期望包含 ${want}?summary=1，实际 ${JSON.stringify(gets)}`)
+    for (const u of gets) assert.ok(!u.startsWith('//'), `${label}: 绝不能出现协议相对路径 ${u}`)
+  }
+})
+
+test('client：子路径普通反代（不经手机网关）下 /__dshm/me 返回 404 / 200 HTML / 200 无关 JSON 都保持桌面端，不误显手机界面也不报错', async (t) => {
+  withRestoredGlobals(t)
+  const meResponses = [
+    ['404', () => reply(404, { error: 'not found' })],
+    ['200 HTML', () => Promise.resolve({ ok: true, status: 200, json: () => Promise.reject(new SyntaxError('Unexpected token <')) })],
+    ['200 无关 JSON', () => reply(200, { ok: true, service: 'nas-portal' })],
+  ]
+  for (const [label, meReply] of meResponses) {
+    const requested = []
+    const c = loadClient({
+      phone: false,
+      baseURI: 'http://nas.test:5666/app/Harness/dsh/',
+      fetchImpl: (url) => {
+        requested.push(url)
+        if (url === '/__dshm/me') return meReply()
+        if (url.startsWith('/app/Harness/dsh/dsh-mobile/panel')) return reply(200, desktopState())
+        return reply(404, {})
+      },
+    })
+    assert.ok(c.slot('conversation.session.header.utilities'), `${label}: 普通反代应注册桌面顶栏按钮`)
+    const app = c.mount(c.h(c.slot('plugins.bundle.config').C, { view: 'full' }))
+    try {
+      await app.flush()
+      assert.ok(find(app.tree, (n) => n.props['aria-label'] === '手机访问'), `${label}: 应渲染桌面设置页`)
+      assert.equal(find(app.tree, (n) => n.props['data-part'] === 'this-phone'), null, `${label}: 不得误显示手机端界面`)
+      assert.equal(find(app.tree, (n) => n.props['data-tone'] === 'err'), null, `${label}: 不应出现错误提示`)
+      assert.ok(!requested.some((u) => u.includes('/__dshm/')), `${label}: 非手机网关不应请求 /__dshm/*`)
+    } finally {
+      app.unmount()
+    }
+  }
+
+  // 真手机网关（有 data-dsh-mobile）仍固定请求根路径 /__dshm/*
+  const push = fakePush('ios-home', { ios: true })
+  const net = phoneFetch({ me: ME })
+  const p = loadClient({ phone: true, baseURI: 'http://nas.test:5666/app/Harness/dsh/', fetchImpl: net.impl, push })
+  const pApp = p.mount(p.h(p.slot('plugins.bundle.config').C, { view: 'full' }))
+  try {
+    await pApp.flush()
+    button(find(pApp.tree, (n) => n.props['data-part'] === 'handoff'), /生成主屏交接码/).props.onClick()
+    await pApp.flush()
+    assert.ok(net.log.includes('GET /__dshm/me'))
+    assert.ok(net.log.includes('POST /__dshm/handoff'))
+  } finally {
+    pApp.unmount()
   }
 })
