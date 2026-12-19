@@ -2,6 +2,13 @@
 
 本文件汇总 `dsh-mobile` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-mobile/releases)。
 
+## [v0.6.1](https://github.com/OrderG-X/dsh-mobile/releases/tag/v0.6.1) — 支持从子路径打开 DSH（2026-12-19）
+
+- 电脑上从带路径的反向代理打开 DSH 时（比如 NAS 的 `/app/Harness/dsh/`），手机端的设置页和顶栏按钮能正常读到状态。
+- 手机扫码配对和访问方式不变。
+
+When DSH on your computer is opened behind a reverse proxy with a path prefix (for example `/app/Harness/dsh/` on a NAS), the settings page and header button now load their status. Phone pairing and access are unchanged.
+
 ## [v0.6.0](https://github.com/OrderG-X/dsh-mobile/releases/tag/v0.6.0) — 零依赖原生浏览器推送、iOS 主屏交接码与旗舰双端界面改版（2026-12-08）
 
 - **零依赖原生浏览器 Web Push**：基于 Node 24+ 原生 `node:crypto` 实现 VAPID ES256（RFC 8292）与 `aes128gcm` 内容加密（RFC 8291），iPhone 主屏 PWA / Android Chrome / 桌面浏览器无需 Bark 或飞书即可直收任务完成、出错、等批准、等回答的系统通知；独立 `/__dshm/` 作用域 Service Worker（不监听 `fetch`、不建缓存，与 DSH 官方隔离），新增同作用域 `/__dshm/go?s=` 跳转路由保障 iOS 主屏冷启动点通知直达对应会话；仅放行 Apple / FCM / Mozilla / WNS 四家官方推送域名防 SSRF，与现有 8 家 Webhook 推送共用开关与独立额度并存。

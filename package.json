@@ -1,6 +1,6 @@
 {
   "name": "@orderg-x/dsh-mobile",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "description": "Scan a QR code and use DSH from your phone's browser: watch tasks live, reply and approve, and get zero-dependency native Web Push notifications right on your phone without third-party apps. One-time QR pairing, optional fixed domain, iOS Home Screen handoff code, and per-device access you can revoke.",
   "license": "MIT",
