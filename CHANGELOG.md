@@ -2,6 +2,14 @@
 
 本文件汇总 `dsh-mobile` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-mobile/releases)。
 
+## v0.6.2 — DSH 0.4 系列兼容
+
+- 修复 DSH 0.4 Cordis 监听选项变更导致的手机批准和提问提醒遗漏，原生批准和回答流程不变。
+- 安装兼容声明允许至 0.4.x（含预览版与后续补丁版），不增加旧版下限；0.5.x 尚未纳入支持。
+- DSH 0.3.0-rc.4、0.3.0-rc.5、0.4.0-alpha.1 已用本地合成手机浏览器验证配对、重启、会话收发及批准提示。
+
+Preserves the approval and question notification order on DSH 0.4 without changing the host decision flow. The installation requirement accepts 0.4.x (including prereleases and later patch releases) and retains earlier-version installation eligibility. DSH 0.5.x and later are not yet supported. Tested hosts: 0.3.0-rc.4, 0.3.0-rc.5 and 0.4.0-alpha.1.
+
 ## [v0.6.1](https://github.com/OrderG-X/dsh-mobile/releases/tag/v0.6.1) — 支持从子路径打开 DSH（2026-12-19）
 
 - 电脑上从带路径的反向代理打开 DSH 时（比如 NAS 的 `/app/Harness/dsh/`），手机端的设置页和顶栏按钮能正常读到状态。
