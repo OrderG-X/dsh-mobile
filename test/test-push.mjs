@@ -153,9 +153,17 @@ test('开关、防刷屏、发一条试试', async () => {
 function fakeCtx() {
   const on = {}
   return {
-    on(name, fn, prepend) { (on[name] ||= []).push({ fn, prepend }); return () => {} },
+    on(name, fn, options = {}) {
+      assert.equal(typeof options, 'object', 'Cordis 0.4 只支持 EventOptions')
+      const queue = on[name] ||= []
+      queue[options.prepend ? 'unshift' : 'push']({ fn })
+      return () => {}
+    },
     emit(name, ...args) { for (const l of on[name] || []) l.fn(...args) },
-    waterfall(name, payload, fallback) { return on[name][0].fn(payload, fallback) },
+    waterfall(name, payload, fallback) {
+      const chain = (on[name] || []).reduceRight((next, l) => () => l.fn(payload, next), fallback)
+      return chain()
+    },
     listeners: on,
   }
 }
@@ -197,8 +205,6 @@ test('接 DSH 的事件：跑完、出错、子任务不推、批准接力照常
   assert.equal(events.length, 2)
 
   // 批准 / 提问：插在最前面，推完交给下一位，结果原样返回
-  assert.equal(ctx.listeners['approval/request'][0].prepend, true)
-  assert.equal(ctx.listeners['user-questions/request'][0].prepend, true)
   const outcome = await ctx.waterfall('approval/request', { agent: top, toolName: 'bash' }, async () => 'allowed-once')
   assert.equal(outcome, 'allowed-once')
   assert.deepEqual(events.at(-1), { kind: 'approval', session: 'a', title: '会话a', tool: 'bash' })
@@ -284,6 +290,19 @@ test('超 30 秒的手动取消（含真实 DSH turn/end aborted）和 aborted/c
   ctx.emit('session/event', session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
   ctx.emit('agent/status', { agent, status: 'idle' })
   assert.deepEqual(events, ['done'])
+})
+
+test('已注册的宿主可直接返回：手机先通知一次，不改变审批或提问结果', async () => {
+  for (const [name, expected] of [['approval/request', 'approval'], ['user-questions/request', 'question']]) {
+    const ctx = fakeCtx()
+    const order = []
+    const hostDecision = { result: 'fixture-only' }
+    ctx.on(name, () => { order.push('host'); return hostDecision })
+    watchAgents(ctx, { event: (kind) => order.push(kind) }, { info: () => ({}) })
+    const result = await ctx.waterfall(name, {}, () => { throw new Error('unexpected fallback') })
+    assert.deepEqual(order, [expected, 'host'])
+    assert.equal(result, hostDecision)
+  }
 })
 
 test('发送失败可立即重试，小时额度只算成功，批准和提问有独立额度', async () => {
