@@ -44,7 +44,8 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dshm-push-'))
 const HOME = path.join(tmp, 'home')
 fs.mkdirSync(HOME, { recursive: true })
 const env = { ...process.env, HOME, USERPROFILE: HOME, DSH_HOME: path.join(tmp, 'dsh-home'), npm_config_registry: REGISTRY, DEEPSEEK_API_KEY: 'sk-e2e-fake' }
-env.PATH = `${path.join(tmp, 'cli', 'node_modules', '.bin')}${path.delimiter}${env.PATH}`
+const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') || 'PATH'
+env[pathKey] = `${path.join(tmp, 'cli', 'node_modules', '.bin')}${path.delimiter}${env[pathKey] || ''}`
 const run = (cmd, args, opts = {}) => {
   const r = spawnSync(cmd, args, { env, encoding: 'utf8', maxBuffer: 64 << 20, shell: WIN && cmd === 'npm', ...opts })
   return { code: r.status, out: ((r.stdout || '') + (r.stderr || '')).trim() }

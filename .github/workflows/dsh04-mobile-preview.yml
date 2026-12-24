@@ -21,4 +21,8 @@ jobs:
       - name: Verify event order
         run: node --import=./e2e/preview/loopback.cjs --test test/test-push.mjs
       - name: Local pairing, restart and approval (no public tunnel or command)
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: node e2e/e2e-push.mjs --paired --preview-safe --dsh "${{ matrix.dsh }}"
