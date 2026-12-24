@@ -1,0 +1,24 @@
+# Isolated preview branch only. Not a release or a declaration of official support.
+name: Mobile exact-host preview
+on:
+  push:
+    branches: ['preview/dsh-040-alpha1-mobile-20261224']
+permissions: { contents: read }
+jobs:
+  preview:
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        dsh: [0.3.0-rc.4, 0.3.0-rc.5, 0.4.0-alpha.1]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v5
+        with: { node-version: '24' }
+      - name: Verify event order
+        run: node --import=./e2e/preview/loopback.cjs --test test/test-push.mjs
+      - name: Local pairing, restart and approval (no public tunnel or command)
+        run: node e2e/e2e-push.mjs --paired --preview-safe --dsh "${{ matrix.dsh }}"

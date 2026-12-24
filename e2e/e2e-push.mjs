@@ -17,12 +17,15 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import { spawn, spawnSync, execFile } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const argv = process.argv.slice(2)
 const DSH_SPEC = argv.includes('--dsh') ? argv[argv.indexOf('--dsh') + 1] : 'latest'
 const paired = argv.includes('--paired')
+const preview = argv.includes('--preview-safe')
+if (preview && !paired) throw Error('--preview-safe requires --paired')
+const sharedHost = process.env.DSH_MOBILE_QA_HOST_PREFIX
 const REGISTRY = 'https://registry.npmjs.org/'
 const WIN = process.platform === 'win32'
 const OS = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[process.platform] || process.platform
@@ -115,7 +118,8 @@ const llm = http.createServer((req, res) => {
       shell = { name: tool && tool.name, escalation: 'sandbox_permissions' in props }
       if (!shell.escalation) return sse(res, [{ type: 'text', text: '这台没有沙盒。' }], 'end_turn')
       const input = { command: `echo hi > "${path.join(HOME, 'outside.txt')}"`, sandbox_permissions: 'danger-full-access', justification: '测试：要写工作区外的文件' }
-      if ('description' in props) input.description = '写一个工作区外的文件'
+      if (preview) { input.command = 'DSHM_QA_NO_EXEC'; input.justification = 'Local synthetic approval only; no executable action' }
+      if ('description' in props) input.description = preview ? 'Local synthetic approval only' : '写一个工作区外的文件'
       return sse(res, [{ type: 'tool_use', id: 'toolu_e2e_1', name: tool.name, input }], 'tool_use')
     }
     return sse(res, [{ type: 'text', text: '你好。' }], 'end_turn')
@@ -143,7 +147,8 @@ function chromeBin() {
 }
 function launchChrome(bin) {
   const udd = path.join(tmp, 'chrome')
-  const proc = spawn(bin, ['--remote-debugging-pipe', `--user-data-dir=${udd}`, '--headless=new', '--no-first-run', '--no-default-browser-check',
+  const offline = preview ? ['--disable-background-networking','--disable-component-update','--disable-domain-reliability','--disable-sync','--no-pings','--disable-dev-shm-usage','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'] : []
+  const proc = spawn(bin, [...offline, '--remote-debugging-pipe', `--user-data-dir=${udd}`, '--headless=new', '--no-first-run', '--no-default-browser-check',
     '--window-size=1280,900', ...(process.env.E2E_LANG ? [`--lang=${process.env.E2E_LANG}`] : []), ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []), ...(process.platform === 'linux' ? ['--no-sandbox'] : []), 'about:blank'],
   { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true })
   const pending = new Map()
@@ -204,9 +209,9 @@ try {
   const tgz = fs.readdirSync(tmp).find((f) => f.endsWith('.tgz'))
   if (!check('打包', pack.code === 0 && tgz, pack.out.slice(-800))) throw new Error('打包失败')
   fs.writeFileSync(path.join(tmp, 'cli', 'package.json'), '{"private":true}')
-  const inst = run('npm', ['i', `@deepseek-ai/dsh@${DSH_SPEC}`, 'pnpm@11', `--registry=${REGISTRY}`, '--no-audit', '--no-fund', '--loglevel=error'], { cwd: path.join(tmp, 'cli') })
-  if (!check(`装 DSH ${DSH_SPEC}`, inst.code === 0, inst.out.slice(-800))) throw new Error('DSH 没装上')
-  const cliDir = path.join(tmp, 'cli', 'node_modules', '@deepseek-ai', 'dsh')
+  const inst = sharedHost ? { code: 0, out: '' } : run('npm', ['i', `@deepseek-ai/dsh@${DSH_SPEC}`, 'pnpm@11', `--registry=${REGISTRY}`, '--no-audit', '--no-fund', '--loglevel=error'], { cwd: path.join(tmp, 'cli') })
+  if (!check(`${sharedHost ? '复用指定宿主' : '装 DSH'} ${DSH_SPEC}`, inst.code === 0, inst.out.slice(-800))) throw new Error('DSH 没装上')
+  const cliDir = path.join(sharedHost || path.join(tmp, 'cli'), 'node_modules', '@deepseek-ai', 'dsh')
   dshVersion = JSON.parse(fs.readFileSync(path.join(cliDir, 'package.json'), 'utf8')).version
   console.log(`DSH ${dshVersion} (${DSH_SPEC}) · ${paired ? 'paired' : 'desktop'} · ${OS}`)
   if (/^\d+\./.test(DSH_SPEC) && dshVersion !== DSH_SPEC) throw new Error('DSH 版本不符')
@@ -215,9 +220,10 @@ try {
   console.log(`  （预览版说明：${seedWelcome(cliDir)}）`)
   const work = path.join(tmp, 'work')
   fs.mkdirSync(work, { recursive: true })
+  const webEnv = preview ? { ...env, NODE_OPTIONS: `--import=${pathToFileURL(path.join(ROOT,'e2e','preview','loopback.cjs')).href}`, DSH_MOBILE_QA_BLOCK_LOG: path.join(tmp,'qa-attempt.log') } : env
   const startWeb = () => new Promise((resolve) => {
     webLog = ''
-    web = spawn(process.execPath, [path.join(cliDir, 'lib', 'bin.js'), 'web', '--no-open', '--port', '0', '--host', '127.0.0.1'], { env, cwd: work, stdio: ['ignore', 'pipe', 'pipe'] })
+    web = spawn(process.execPath, [path.join(cliDir, 'lib', 'bin.js'), 'web', '--no-open', '--port', '0', '--host', '127.0.0.1'], { env: webEnv, cwd: work, stdio: ['ignore', 'pipe', 'pipe'] })
     const on = (d) => { webLog = (webLog + d).slice(-50000); const m = /dsh web: (http:\/\/\S+)/.exec(webLog); if (m) resolve(m[1]) }
     web.stdout.on('data', on)
     web.stderr.on('data', on)
@@ -340,18 +346,24 @@ try {
   const end2 = Date.now() + 60000
   while (Date.now() < end2 && !(shell && !shell.escalation) && !pushes.slice(before2).some((p) => /批准|approval/i.test(p.title))) await sleep(1000)
   const ask = pushes.slice(before2).find((p) => /批准|approval/i.test(p.title))
-  if (shell && !shell.escalation) console.log(`  （这台机器上 DSH 的 ${shell.name || '命令行工具'} 没有沙盒，不会弹批准：跳过这一项）`)
+  if (!preview && shell && !shell.escalation) console.log(`  （这台机器上 DSH 的 ${shell.name || '命令行工具'} 没有沙盒，不会弹批准：跳过这一项）`)
   else check('要批准时收到「等你批准」', ask, `收到 ${JSON.stringify(pushes.slice(before2))}；全部推送 ${JSON.stringify(pushes)}；页面 ${(await page('document.body.innerText.slice(-800)').catch((e) => e.message))}`)
   if (ask) {
     console.log(`  （通知：${ask.title} / ${ask.body}）`)
     const card = await until(`/批准|允许|Allow|Approve/i.test(document.body.innerText)`, 20000)
     check('批准卡片照常出现（推送没替用户做决定）', card, (await page('document.body.innerText.slice(-600)').catch((e) => e.message)))
+    if (preview) {
+      const controls = await until(`/reject|deny|拒绝/i.test([...document.querySelectorAll('button')].map(x=>x.textContent).join(' ')) && /allow once|approve once|允许一次|仅此一次|仅本次允许|本次允许|批准一次|仅允许本次/i.test([...document.querySelectorAll('button')].map(x=>x.textContent).join(' '))`, 20000)
+      check('可见拒绝及允许一次控件，且没有自动决定', controls && !llmLog.some(x => x.result))
+      check('未尝试执行测试请求或启动隧道', !fs.existsSync(webEnv.DSH_MOBILE_QA_BLOCK_LOG))
+    }
     check('命令还没执行', !fs.existsSync(path.join(HOME, 'outside.txt')))
   }
 } catch (e) {
   check('没有异常', false, (e && e.stack) || e)
 } finally {
-  if (failed().length) {
+  if (preview && failed().length) console.log('Preview: raw host, model and device logs omitted; only named assertions are reported.')
+  if (!preview && failed().length) {
     console.log(`\n── DSH 日志 ──\n${webLog.split('\n').slice(-25).join('\n')}`)
     console.log(`\n── 模型请求 ──\n${JSON.stringify(llmLog.slice(-8), null, 1)}`)
     const ml = path.join(tmp, 'dsh-home', 'dsh-mobile', 'mobile.log')
