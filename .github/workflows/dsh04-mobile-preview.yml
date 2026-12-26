@@ -1,7 +1,7 @@
-name: Mobile 0.6.2 candidate exact-host rehearsal
+name: Mobile 0.6.2 exact-host alpha.2 regression
 on:
   push:
-    branches: ['verify/mobile-0.6.2-dsh04-20261224']
+    branches: ['verify/mobile-dsh-alpha2-20261226']
 permissions: { contents: read }
 jobs:
   preview:
@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-        dsh: [0.3.0-rc.4, 0.3.0-rc.5, 0.4.0-alpha.1]
+        dsh: [0.4.0-alpha.2, 0.3.0-rc.5]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
