@@ -1,0 +1,53 @@
+name: Mobile published 0.6.2 exact-host regression
+on:
+  push:
+    branches: ['verify/mobile-rc2-alpha1-20261229']
+permissions:
+  contents: read
+jobs:
+  mobile:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        dsh: ['0.4.0-rc.2', '0.4.1-alpha.1']
+    runs-on: ${{ matrix.os }}
+    name: Mobile 0.6.2 / DSH ${{ matrix.dsh }} / ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 5d7b93a0c628905025e13ce1bca64beb38bbc04b
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: d3c3b2e39b0a823cd60bffc5f8fc5fadc7600360
+          path: qa-fixture
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Prepare loopback-only harness and exact registry tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=$(npm pack @orderg-x/dsh-mobile@0.6.2 --registry=https://registry.npmjs.org/ --ignore-scripts --silent)
+          node - "$archive" <<'NODE'
+          const fs=require("node:fs"), crypto=require("node:crypto"), path=require("node:path");
+          const tar=path.resolve(process.argv[2]), data=fs.readFileSync(tar);
+          const sri="sha512-"+crypto.createHash("sha512").update(data).digest("base64");
+          if (sri!=="sha512-fgA5uGqRZRkqSMaq0sHixeR5aev6O/pC+R1hj2GM4lkhINAc9xCrEhZIFsAvKW5shcX8sqPoTOC/bZe9v1VteA==") throw Error("Registry tarball differs from verified 0.6.2 package");
+          console.log("Verified published 0.6.2:",sri);
+          fs.mkdirSync("e2e/preview",{recursive:true}); fs.copyFileSync("qa-fixture/e2e/preview/loopback.cjs","e2e/preview/loopback.cjs");
+          const src=fs.readFileSync("qa-fixture/e2e/e2e-push.mjs","utf8"), old="const pack = run('npm', ['pack', '--pack-destination', tmp], { cwd: ROOT })";
+          if(src.split(old).length!==2) throw Error("Fixture did not have exactly one package source");
+          fs.writeFileSync("e2e/e2e-push.mjs",src.replace(old,"fs.copyFileSync("+JSON.stringify(tar)+", path.join(tmp, 'published-mobile-0.6.2.tgz')); const pack = {code:0, out:'Verified published tarball'}"));
+          NODE
+      - name: Check release manifest and notification event handling
+        run: node --import=./e2e/preview/loopback.cjs --test test/test-push.mjs test/test-compatibility.mjs
+      - name: Install published archive, boot actual exact host and verify mobile workflows
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
+        run: node e2e/e2e-push.mjs --paired --preview-safe --dsh "${{ matrix.dsh }}"
